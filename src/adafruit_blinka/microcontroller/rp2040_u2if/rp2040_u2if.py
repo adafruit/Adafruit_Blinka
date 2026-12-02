@@ -6,6 +6,7 @@
 
 import os
 import time
+import warnings
 import hid
 
 # Use to set delay between reset and device reopen. if negative, don't reset at all
@@ -21,6 +22,9 @@ class RP2040_u2if:
     # MISC
     RESP_OK = 0x01
     SYS_RESET = 0x10
+
+    # Seconds to wait for the immediate reply to a stream announcement.
+    STREAM_ANNOUNCE_TIMEOUT = 2.0
 
     # GPIO
     GPIO_INIT_PIN = 0x20
@@ -80,6 +84,7 @@ class RP2040_u2if:
         self._i2c_index = None
         self._spi_index = None
         self._serial = None
+        self._serial_unavailable = False
         self._neopixel_initialized = False
         self._uart_rx_buffer = None
 
@@ -95,6 +100,82 @@ class RP2040_u2if:
             # return is 64 byte response report
             return self._hid.read(64)
         return None
+
+    def _hid_read_until(self, report_id, timeout=None):
+        """Read HID reports until one with report_id arrives, skipping others.
+
+        timeout is in seconds; None waits forever, like the rest of the driver.
+        Raises TimeoutError when the deadline passes.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if deadline is None:
+                resp = self._hid.read(64)
+            else:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise TimeoutError(
+                        f"u2if: no 0x{report_id:02X} report within {timeout:.1f} s"
+                    )
+                # hidapi returns an empty list when the timeout expires
+                resp = self._hid.read(64, remaining_ms)
+            if resp and resp[0] == report_id:
+                return resp
+
+    def _open_serial(self):
+        """Open the u2if CDC data port.
+
+        Returns the port, or None if it can't be used. A failure is remembered,
+        and warned about once, so later writes go straight to HID.
+        """
+        if self._serial is not None:
+            return self._serial
+        if self._serial_unavailable:
+            return None
+        reason = "no matching serial port"
+        try:
+            import serial
+            import serial.tools.list_ports
+        except ImportError:
+            reason = "pyserial is not installed"
+        else:
+            for port in serial.tools.list_ports.comports():
+                if port.vid == self._vid and port.pid == self._pid:
+                    try:
+                        self._serial = serial.Serial(port.device)
+                        return self._serial
+                    except (OSError, serial.SerialException) as err:
+                        reason = f"cannot open {port.device}: {err}"
+                        break
+        self._serial_unavailable = True
+        warnings.warn(f"u2if: large writes will use HID ({reason}).")
+        return None
+
+    def _serial_write(self, buf):
+        """Send stream data over the CDC port."""
+        self._serial.write(buf)
+        if len(buf) % 64 == 0:
+            # u2if firmware quirk: a transfer that is a multiple of 64 bytes can be
+            # left pending, so add a byte. The firmware discards it.
+            self._serial.write(b"\x00")
+        self._serial.flush()
+
+    def _stream_write(self, cmd_id, header, payload, timeout):
+        """Announce a write over HID, send its data over CDC, wait for completion.
+
+        timeout (seconds) bounds the wait for the completion report.
+        Returns None if the serial port can't be used (nothing was sent),
+        otherwise whether the firmware reported success.
+        """
+        if self._open_serial() is None:
+            return None
+        self._serial.reset_output_buffer()
+        self._hid_xfer(bytes([cmd_id]) + header, False)
+        resp = self._hid_read_until(cmd_id, self.STREAM_ANNOUNCE_TIMEOUT)
+        if resp[1] != self.RESP_OK:
+            raise RuntimeError("u2if stream announce error")
+        self._serial_write(payload)
+        return self._hid_read_until(cmd_id, timeout)[1] == self.RESP_OK
 
     def _reset(self):
         self._hid_xfer(bytes([self.SYS_RESET]), False)
