@@ -14,6 +14,7 @@ RP2040_U2IF_RESET_DELAY = float(os.environ.get("RP2040_U2IF_RESET_DELAY", 1))
 
 # pylint: disable=import-outside-toplevel,too-many-branches,too-many-statements
 # pylint: disable=too-many-arguments,too-many-function-args, too-many-public-methods
+# pylint: disable=too-many-instance-attributes
 
 
 class RP2040_u2if:
@@ -23,8 +24,12 @@ class RP2040_u2if:
     RESP_OK = 0x01
     SYS_RESET = 0x10
 
+    # Writes larger than this many bytes go over the USB serial (CDC) port.
+    STREAM_THRESHOLD = 3 * 64
     # Seconds to wait for the immediate reply to a stream announcement.
     STREAM_ANNOUNCE_TIMEOUT = 2.0
+    # Seconds added to twice the expected bus time when waiting for completion.
+    STREAM_TIMEOUT_MARGIN = 2.0
 
     # GPIO
     GPIO_INIT_PIN = 0x20
@@ -85,6 +90,7 @@ class RP2040_u2if:
         self._spi_index = None
         self._serial = None
         self._serial_unavailable = False
+        self._spi_baudrate = None  # sizes the streamed-write completion timeout
         self._neopixel_initialized = False
         self._uart_rx_buffer = None
 
@@ -455,6 +461,7 @@ class RP2040_u2if:
         )
         if resp[1] != self.RESP_OK:
             raise RuntimeError("SPI init error.")
+        self._spi_baudrate = baudrate
 
     def spi_set_port(self, index):
         """Set SPI port."""
@@ -468,6 +475,29 @@ class RP2040_u2if:
             raise RuntimeError("SPI bus not initialized.")
 
         end = end if end else len(buffer)
+
+        nbytes = end - start
+        if nbytes > self.STREAM_THRESHOLD:
+            stream_cmd = (
+                self.SPI0_WRITE_FROM_UART
+                if self._spi_index == 0
+                else self.SPI1_WRITE_FROM_UART
+            )
+            # Assume Blinka's 100 kHz default if the bus was never configured.
+            # Twice the bus time, because the real clock can be below the request.
+            baudrate = self._spi_baudrate or 100_000
+            timeout = self.STREAM_TIMEOUT_MARGIN + 2 * nbytes * 8 / baudrate
+            done = self._stream_write(
+                stream_cmd,
+                nbytes.to_bytes(4, byteorder="little"),
+                bytes(buffer[start:end]),
+                timeout,
+            )
+            if done is True:
+                return
+            if done is False:
+                raise RuntimeError("SPI write error")
+            # done is None: no usable serial port, so send it over HID
 
         write_cmd = self.SPI0_WRITE if self._spi_index == 0 else self.SPI1_WRITE
 
