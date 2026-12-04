@@ -11,6 +11,20 @@ import hid
 # Use to set delay between reset and device reopen. if negative, don't reset at all
 RP2040_U2IF_RESET_DELAY = float(os.environ.get("RP2040_U2IF_RESET_DELAY", 1))
 
+# Picks the board when more than one with the same USB VID and PID is plugged in
+SERIAL_NUMBER_VARIABLE = "BLINKA_U2IF_SERIAL_NUMBER"
+
+
+def _same_serial_number(first, second):
+    """Compare USB serial numbers, ignoring case and a leading 0x."""
+
+    def normalize(serial_number):
+        serial_number = (serial_number or "").strip().upper()
+        return serial_number[2:] if serial_number.startswith("0X") else serial_number
+
+    return normalize(first) != "" and normalize(first) == normalize(second)
+
+
 # pylint: disable=import-outside-toplevel,too-many-branches,too-many-statements
 # pylint: disable=too-many-arguments,too-many-function-args, too-many-public-methods
 
@@ -75,6 +89,7 @@ class RP2040_u2if:
     def __init__(self):
         self._vid = None
         self._pid = None
+        self._serial_number = None
         self._hid = None
         self._opened = False
         self._i2c_index = None
@@ -103,7 +118,7 @@ class RP2040_u2if:
         start = time.monotonic()
         while time.monotonic() - start < 5:
             try:
-                self._hid.open(self._vid, self._pid)
+                self._open_hid()
             except OSError:
                 time.sleep(0.1)
                 continue
@@ -113,15 +128,62 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     # MISC
     # ----------------------------------------------------------------
+    @staticmethod
+    def _choose_board(vid, pid):
+        """Return the USB serial number of the board to open, or None to open
+        the only board with this USB VID and PID.
+
+        With more than one board of this USB ID plugged in, Blinka would open
+        the first one it finds, which can change from run to run, and could
+        use the serial port of a different board. BLINKA_U2IF_SERIAL_NUMBER
+        picks the board instead. Without it, this raises.
+
+        Only boards with this USB ID are counted. With boards of other types
+        also plugged in, platformdetect chooses which type Blinka opens, so
+        the same set of boards can fail on one run and open on the next.
+        """
+        boards = {device["path"]: device for device in hid.enumerate(vid, pid)}
+        wanted = os.environ.get(SERIAL_NUMBER_VARIABLE, "").strip()
+        if not wanted and len(boards) <= 1:
+            return None
+        for device in boards.values():
+            if _same_serial_number(device.get("serial_number"), wanted):
+                return device["serial_number"]
+        usb_id = f"{vid:04x}:{pid:04x}"
+        if wanted:
+            problem = (
+                f"{SERIAL_NUMBER_VARIABLE} is {wanted}, but no u2if board with "
+                f"USB ID {usb_id} has that serial number. Found:"
+            )
+        else:
+            problem = (
+                f"Found {len(boards)} u2if boards with USB ID {usb_id}. Set "
+                f"{SERIAL_NUMBER_VARIABLE} to the serial number of the one to use:"
+            )
+        listed = "\n".join(
+            f"  {device.get('product_string') or 'u2if'}, "
+            f"serial number {device.get('serial_number') or '(none)'}"
+            for device in boards.values()
+        )
+        raise RuntimeError(f"{problem}\n{listed}")
+
+    def _open_hid(self):
+        """Open the chosen board, or the only one with this USB VID and PID."""
+        if self._serial_number:
+            self._hid.open(self._vid, self._pid, self._serial_number)
+        else:
+            self._hid.open(self._vid, self._pid)
+
     def open(self, vid, pid):
         """Open HID interface for given USB VID and PID."""
 
         if self._opened:
             return
+        self._serial_number = self._choose_board(vid, pid)
         self._vid = vid
         self._pid = pid
         self._hid = hid.device()
-        self._hid.open(self._vid, self._pid)
+        self._open_hid()
         if RP2040_U2IF_RESET_DELAY >= 0:
             self._reset()
         self._opened = True
@@ -441,7 +503,10 @@ class RP2040_u2if:
 
             ports = serial.tools.list_ports.comports()
             for port in ports:
-                if port.vid == self._vid and port.pid == self._pid:
+                if (port.vid, port.pid) == (self._vid, self._pid) and (
+                    self._serial_number is None
+                    or _same_serial_number(port.serial_number, self._serial_number)
+                ):
                     self._serial = serial.Serial(port.device)
                     break
         if self._serial is None:
