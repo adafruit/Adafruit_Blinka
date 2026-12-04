@@ -13,6 +13,8 @@ import hid
 MCP2221_HID_DELAY = float(os.environ.get("BLINKA_MCP2221_HID_DELAY", 0))
 # Use to set delay between reset and device reopen. if negative, don't reset at all
 MCP2221_RESET_DELAY = float(os.environ.get("BLINKA_MCP2221_RESET_DELAY", 0.5))
+# Picks the board when more than one MCP2221 is plugged in
+SERIAL_NUMBER_VARIABLE = "BLINKA_MCP2221_SERIAL_NUMBER"
 
 # from the C driver
 # http://ww1.microchip.com/downloads/en/DeviceDoc/mcp2221_0_1.tar.gz
@@ -56,7 +58,8 @@ class MCP2221:
 
     def __init__(self):
         self._hid = hid.device()
-        self._hid.open(MCP2221.VID, MCP2221.PID)
+        self._serial_number = self._choose_board()
+        self._open_hid()
         self._hid_in_sync = True
         # make sure the device gets closed before exit
         atexit.register(self.close)
@@ -66,6 +69,64 @@ class MCP2221:
         for pin in range(4):
             self.gp_set_mode(pin, self.GP_GPIO)  # set to GPIO mode
             self.gpio_set_direction(pin, 1)  # set to INPUT
+
+    @staticmethod
+    def _choose_board():
+        """Return the USB serial number of the MCP2221 to open, or None to open
+        the only one plugged in.
+
+        With more than one MCP2221 plugged in, Blinka would open the first one
+        it finds, which can change from run to run. BLINKA_MCP2221_SERIAL_NUMBER
+        picks the board instead. Without it, this raises.
+        """
+        boards = {
+            device["path"]: device for device in hid.enumerate(MCP2221.VID, MCP2221.PID)
+        }.values()
+        wanted = os.environ.get(SERIAL_NUMBER_VARIABLE, "").strip()
+        if not wanted and len(boards) <= 1:
+            return None
+        matches = [
+            device
+            for device in boards
+            if wanted
+            and (device.get("serial_number") or "").strip().upper() == wanted.upper()
+        ]
+        if len(matches) == 1:
+            return matches[0]["serial_number"]
+        if not wanted:
+            problem = (
+                f"Found {len(boards)} MCP2221 boards. Set {SERIAL_NUMBER_VARIABLE} "
+                "to the serial number of the one to use:"
+            )
+        elif matches:
+            problem = (
+                f"{SERIAL_NUMBER_VARIABLE} is {wanted}, but {len(matches)} MCP2221 "
+                "boards have that serial number, so Blinka can't tell them apart. Found:"
+            )
+        else:
+            problem = (
+                f"{SERIAL_NUMBER_VARIABLE} is {wanted}, but no MCP2221 board has "
+                "that serial number. Found:"
+            )
+        listed = "\n".join(
+            f"  MCP2221, serial number {device.get('serial_number') or '(none)'}"
+            for device in boards
+        )
+        if not all((device.get("serial_number") or "").strip() for device in boards):
+            listed += (
+                "\nA board with no serial number needs USB serial number reporting "
+                "turned on first: set bit 7 of chip settings byte 0 in its flash, "
+                "with Microchip's MCP2221 Utility or by sending the chip's Write "
+                "Flash Data command (0xB1) over HID."
+            )
+        raise RuntimeError(f"{problem}\n{listed}")
+
+    def _open_hid(self):
+        """Open the chosen board, or the only MCP2221 plugged in."""
+        if self._serial_number:
+            self._hid.open(MCP2221.VID, MCP2221.PID, self._serial_number)
+        else:
+            self._hid.open(MCP2221.VID, MCP2221.PID)
 
     def close(self):
         """Close the hid device. Does nothing if the device is not open."""
@@ -166,7 +227,7 @@ class MCP2221:
         start = time.monotonic()
         while time.monotonic() - start < 5:
             try:
-                self._hid.open(MCP2221.VID, MCP2221.PID)
+                self._open_hid()
             except OSError:
                 # try again
                 time.sleep(0.1)

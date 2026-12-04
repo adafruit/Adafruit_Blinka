@@ -91,6 +91,7 @@ def backend(monkeypatch):
     device = InertHID()
     hid = ModuleType("hid")
     hid.device = lambda: device
+    hid.enumerate = lambda vendor_id, product_id: []
     monkeypatch.setitem(sys.modules, "hid", hid)
     monkeypatch.setenv("BLINKA_MCP2221_RESET_DELAY", "-1")
     monkeypatch.setenv("BLINKA_MCP2221_HID_DELAY", "0")
