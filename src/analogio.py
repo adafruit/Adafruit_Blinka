@@ -62,6 +62,22 @@ elif detector.board.feather_u2if:
     from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
         AnalogIn_Feather as AnalogIn,
     )
+elif detector.board.feather_can_u2if:
+    from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
+        AnalogIn_Feather_CAN as AnalogIn,
+    )
+elif detector.board.feather_epd_u2if:
+    from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
+        AnalogIn_Feather_EPD as AnalogIn,
+    )
+elif detector.board.feather_rfm_u2if:
+    from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
+        AnalogIn_Feather_RFM as AnalogIn,
+    )
+elif detector.board.kb2040_u2if:
+    from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
+        AnalogIn_KB2040 as AnalogIn,
+    )
 elif detector.board.qtpy_u2if:
     from adafruit_blinka.microcontroller.rp2040_u2if.analogio import (
         AnalogIn_QTPY as AnalogIn,
