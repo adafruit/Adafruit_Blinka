@@ -39,14 +39,50 @@ class AnalogIn_Pico(AnalogIn):
     """AnalogIn Base Class for Pico u2if"""
 
     def __init__(self, pin):
-        # per their pinout, why only two?
-        if pin.id not in (26, 27):
+        # ADC0-ADC2 on GP26-GP28; GP29 is not on the Pico header (it reads VSYS / 3)
+        if pin.id not in (26, 27, 28):
             raise ValueError("Pin does not support ADC.")
         super().__init__(pin)
 
 
 class AnalogIn_Feather(AnalogIn):
     """AnalogIn Base Class for Feather u2if"""
+
+    def __init__(self, pin):
+        if pin.id not in (26, 27, 28):
+            raise ValueError("Pin does not support ADC.")
+        super().__init__(pin)
+
+
+class AnalogIn_Feather_CAN(AnalogIn):
+    """AnalogIn Base Class for Feather RP2040 CAN u2if"""
+
+    def __init__(self, pin):
+        if pin.id not in (26, 27, 28):
+            raise ValueError("Pin does not support ADC.")
+        super().__init__(pin)
+
+
+class AnalogIn_Feather_EPD(AnalogIn):
+    """AnalogIn Base Class for Feather RP2040 ThinkInk u2if"""
+
+    def __init__(self, pin):
+        if pin.id not in (26, 27, 28):
+            raise ValueError("Pin does not support ADC.")
+        super().__init__(pin)
+
+
+class AnalogIn_Feather_RFM(AnalogIn):
+    """AnalogIn Base Class for Feather RP2040 RFM u2if"""
+
+    def __init__(self, pin):
+        if pin.id not in (26, 27, 28):
+            raise ValueError("Pin does not support ADC.")
+        super().__init__(pin)
+
+
+class AnalogIn_KB2040(AnalogIn):
+    """AnalogIn Base Class for KB2040 u2if"""
 
     def __init__(self, pin):
         if pin.id not in (26, 27, 28):
