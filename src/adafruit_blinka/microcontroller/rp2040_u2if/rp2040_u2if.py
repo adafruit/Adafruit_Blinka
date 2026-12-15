@@ -12,6 +12,21 @@ import hid
 # Use to set delay between reset and device reopen. if negative, don't reset at all
 RP2040_U2IF_RESET_DELAY = float(os.environ.get("RP2040_U2IF_RESET_DELAY", 1))
 
+
+def _same_serial_number(first, second):
+    """Compare USB serial numbers, ignoring case and a leading 0x.
+
+    Windows reports a serial port's serial number from the device instance ID,
+    in capitals, so the u2if "0xE661..." can come back as "0XE661...".
+    """
+
+    def normalize(serial_number):
+        serial_number = (serial_number or "").strip().upper()
+        return serial_number[2:] if serial_number.startswith("0X") else serial_number
+
+    return normalize(first) != "" and normalize(first) == normalize(second)
+
+
 # pylint: disable=import-outside-toplevel,too-many-branches,too-many-statements
 # pylint: disable=too-many-arguments,too-many-function-args, too-many-public-methods
 # pylint: disable=too-many-instance-attributes
@@ -128,59 +143,94 @@ class RP2040_u2if:
             if resp and resp[0] == report_id:
                 return resp
 
-    def _open_serial(self):
-        """Open the u2if CDC data port.
+    def _hid_serial_number(self):
+        """USB serial number of the open HID device, or None if it has none."""
+        try:
+            return self._hid.get_serial_number_string() or None
+        except (OSError, ValueError):
+            return None
 
-        Returns the port, or None if it can't be used. A failure is remembered,
-        and warned about once, so later writes go straight to HID.
+    def _open_serial(self):
+        """Open the u2if CDC data port on the same board as the HID device.
+
+        With two boards sharing a USB VID and PID, the first matching serial
+        port can be on the other board, so the port must also have the HID
+        device's USB serial number.
+        Returns None once self._serial is open, otherwise why it can't be.
         """
         if self._serial is not None:
-            return self._serial
-        if self._serial_unavailable:
             return None
-        reason = "no matching serial port"
         try:
             import serial
             import serial.tools.list_ports
         except ImportError:
-            reason = "pyserial is not installed"
-        else:
-            for port in serial.tools.list_ports.comports():
-                if port.vid == self._vid and port.pid == self._pid:
-                    try:
-                        self._serial = serial.Serial(port.device)
-                        return self._serial
-                    except (OSError, serial.SerialException) as err:
-                        reason = f"cannot open {port.device}: {err}"
-                        break
-        self._serial_unavailable = True
-        warnings.warn(f"u2if: large writes will use HID ({reason}).")
-        return None
+            return "pyserial is not installed"
+        serial_number = self._hid_serial_number()
+        if serial_number is None:
+            return "the HID device reports no USB serial number"
+        for port in serial.tools.list_ports.comports():
+            if (port.vid, port.pid) == (self._vid, self._pid) and _same_serial_number(
+                port.serial_number, serial_number
+            ):
+                try:
+                    self._serial = serial.Serial(port.device)
+                except (OSError, serial.SerialException) as err:
+                    return f"cannot open {port.device}: {err}"
+                return None
+        return f"no serial port with USB serial number {serial_number}"
 
-    def _serial_write(self, buf):
-        """Send stream data over the CDC port."""
-        self._serial.write(buf)
-        if len(buf) % 64 == 0:
-            # u2if firmware quirk: a transfer that is a multiple of 64 bytes can be
-            # left pending, so add a byte. The firmware discards it.
-            self._serial.write(b"\x00")
-        self._serial.flush()
+    def _stream_port(self):
+        """The CDC port for streamed writes, or None to use HID instead.
+
+        A failure is remembered, and warned about once, so later writes go
+        straight to HID.
+        """
+        if self._serial is None and not self._serial_unavailable:
+            problem = self._open_serial()
+            if problem is not None:
+                self._serial_unavailable = True
+                warnings.warn(f"u2if: large writes will use HID ({problem}).")
+        return self._serial
+
+    def _serial_write(self, buf, timeout):
+        """Send stream data over the CDC port, giving up after timeout seconds.
+
+        There is no flush(): it waits for the output to drain with no time
+        limit. The firmware's completion report confirms delivery instead.
+        """
+        import serial
+
+        port = self._serial
+        port.write_timeout = timeout
+        try:
+            port.write(buf)
+            if len(buf) % 64 == 0:
+                # u2if firmware quirk: a transfer that is a multiple of 64 bytes
+                # can be left pending, so add a byte. The firmware discards it.
+                port.write(b"\x00")
+        except serial.SerialTimeoutException as err:
+            raise TimeoutError(
+                f"u2if: serial port took over {timeout:.1f} s to accept the data"
+            ) from err
+        finally:
+            port.write_timeout = None  # NeoPixel writes expect blocking writes
 
     def _stream_write(self, cmd_id, header, payload, timeout):
         """Announce a write over HID, send its data over CDC, wait for completion.
 
-        timeout (seconds) bounds the wait for the completion report.
+        timeout (seconds) bounds the serial write and, separately, the wait for
+        the completion report.
         Returns None if the serial port can't be used (nothing was sent),
         otherwise whether the firmware reported success.
         """
-        if self._open_serial() is None:
+        if self._stream_port() is None:
             return None
         self._serial.reset_output_buffer()
         self._hid_xfer(bytes([cmd_id]) + header, False)
         resp = self._hid_read_until(cmd_id, self.STREAM_ANNOUNCE_TIMEOUT)
         if resp[1] != self.RESP_OK:
             raise RuntimeError("u2if stream announce error")
-        self._serial_write(payload)
+        self._serial_write(payload, timeout)
         return self._hid_read_until(cmd_id, timeout)[1] == self.RESP_OK
 
     def _reset(self):
@@ -475,8 +525,11 @@ class RP2040_u2if:
             raise RuntimeError("SPI bus not initialized.")
 
         end = end if end else len(buffer)
+        # Slice like CircuitPython: an end past the buffer sends what is there,
+        # so the byte counts sent to the firmware come from the data itself.
+        data = bytes(buffer[start:end])
 
-        nbytes = end - start
+        nbytes = len(data)
         if nbytes > self.STREAM_THRESHOLD:
             stream_cmd = (
                 self.SPI0_WRITE_FROM_UART
@@ -490,7 +543,7 @@ class RP2040_u2if:
             done = self._stream_write(
                 stream_cmd,
                 nbytes.to_bytes(4, byteorder="little"),
-                bytes(buffer[start:end]),
+                data,
                 timeout,
             )
             if done is True:
@@ -501,15 +554,11 @@ class RP2040_u2if:
 
         write_cmd = self.SPI0_WRITE if self._spi_index == 0 else self.SPI1_WRITE
 
-        while (end - start) > 0:
-            remain_bytes = end - start
-            chunk = min(remain_bytes, 64 - 3)
-            resp = self._hid_xfer(
-                bytes([write_cmd, chunk]) + buffer[start : (start + chunk)], True
-            )
+        for offset in range(0, nbytes, 64 - 3):
+            chunk = data[offset : offset + 64 - 3]
+            resp = self._hid_xfer(bytes([write_cmd, len(chunk)]) + chunk, True)
             if resp[1] != self.RESP_OK:
                 raise RuntimeError("SPI write error")
-            start += chunk
 
     def spi_readinto(self, buffer, *, start=0, end=None, write_value=0):
         """SPI readinto."""
@@ -545,18 +594,10 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     def neopixel_write(self, gpio, buf):
         """NeoPixel write."""
-        # open serial (data is sent over this)
-        if self._serial is None:
-            import serial
-            import serial.tools.list_ports
-
-            ports = serial.tools.list_ports.comports()
-            for port in ports:
-                if port.vid == self._vid and port.pid == self._pid:
-                    self._serial = serial.Serial(port.device)
-                    break
-        if self._serial is None:
-            raise RuntimeError("Could not find Pico com port.")
+        # open serial (data is sent over this), on the same board as HID
+        problem = self._open_serial()
+        if problem is not None:
+            raise RuntimeError(f"Could not find Pico com port ({problem}).")
 
         # init
         if not self._neopixel_initialized:

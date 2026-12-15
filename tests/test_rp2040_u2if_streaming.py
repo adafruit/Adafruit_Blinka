@@ -27,6 +27,8 @@ SPI0_STREAM, SPI1_STREAM = 0x64, 0x74
 I2C0_WRITE = 0x82
 WS2812B_WRITE = 0xA2
 STREAM_COMMANDS = {0x64, 0x74, 0x84, 0x94, WS2812B_WRITE}
+# USB serial numbers as the u2if firmware reports them: "0x" and the chip ID
+BOARD_A, BOARD_B = "0xE6616407E353672D", "0xE660D05113227730"
 
 
 def report(*data):
@@ -54,11 +56,19 @@ class FakeSerial:
         self.writes = []
         self.events = []
         self.write_error = None
+        self.write_timeout = None  # pyserial's default: write() blocks
+        self.write_timeouts = []
+        self.stalled = False  # the board stops reading the port
+        self.timeout_error = TimeoutError  # replaced by FakePorts.install
 
     def write(self, data):
-        """Record bytes; optionally fail like a disconnected port."""
+        """Record bytes; optionally fail like a disconnected or stalled port."""
+        self.write_timeouts.append(self.write_timeout)
         if self.write_error is not None:
             raise self.write_error
+        if self.stalled:
+            assert self.write_timeout is not None, "driver would block forever"
+            raise self.timeout_error("Write timeout")
         self.writes.append(bytes(data))
         self.data += bytes(data)
         return len(data)
@@ -83,9 +93,10 @@ class FakeHid:
     the announced number of bytes has been written to the serial port.
     """
 
-    def __init__(self, clock, serial_port):
+    def __init__(self, clock, serial_port, serial_number=BOARD_A):
         self.clock = clock
         self.serial = serial_port
+        self.serial_number = serial_number
         self.reports = []
         self.read_timeouts = []
         self.queue = deque()
@@ -125,9 +136,20 @@ class FakeHid:
         self.clock.now += timeout_ms / 1000
         return []
 
+    def get_serial_number_string(self):
+        """The USB serial number of the opened board, as hidapi returns it."""
+        return self.serial_number
+
     def sent(self, cmd):
         """Reports sent with this command ID."""
         return [r for r in self.reports if r[0] == cmd]
+
+
+def listing(port, serial_number=BOARD_A, usb_id=(VID, PID)):
+    """A comports() entry for a fake port."""
+    return SimpleNamespace(
+        vid=usb_id[0], pid=usb_id[1], device=port.device, serial_number=serial_number
+    )
 
 
 class FakePorts:
@@ -135,11 +157,24 @@ class FakePorts:
 
     def __init__(self, port):
         self.port = port
+        self.ports = {port.device: port}
         self.comports_calls = 0
         self.open_calls = 0
         self.open_error = None
-        self.listed = [SimpleNamespace(vid=VID, pid=PID, device=port.device)]
-        self.SerialException = None  # pylint: disable=invalid-name
+        self.listed = [listing(port)]
+        # pylint: disable=invalid-name
+        self.SerialException = None
+        self.SerialTimeoutException = None
+
+    def add(self, port, serial_number, first=False):
+        """Plug in another board's serial port, listed first or last."""
+        self.ports[port.device] = port
+        port.timeout_error = self.SerialTimeoutException
+        entry = listing(port, serial_number)
+        if first:
+            self.listed.insert(0, entry)
+        else:
+            self.listed.append(entry)
 
     def install(self, monkeypatch):
         """Put fake serial, serial.tools and serial.tools.list_ports in sys.modules."""
@@ -150,6 +185,9 @@ class FakePorts:
         class SerialException(OSError):
             """pyserial's exception is an IOError subclass."""
 
+        class SerialTimeoutException(SerialException):
+            """Raised by pyserial's write() when write_timeout expires."""
+
         def comports():
             self.comports_calls += 1
             return list(self.listed)
@@ -158,11 +196,11 @@ class FakePorts:
             self.open_calls += 1
             if self.open_error is not None:
                 raise self.open_error
-            assert device == self.port.device
-            return self.port
+            return self.ports[device]
 
         serial_mod.Serial = open_port
         serial_mod.SerialException = SerialException
+        serial_mod.SerialTimeoutException = SerialTimeoutException
         serial_mod.tools = tools
         tools.list_ports = list_ports
         list_ports.comports = comports
@@ -170,6 +208,9 @@ class FakePorts:
         monkeypatch.setitem(sys.modules, "serial.tools", tools)
         monkeypatch.setitem(sys.modules, "serial.tools.list_ports", list_ports)
         self.SerialException = SerialException
+        self.SerialTimeoutException = SerialTimeoutException
+        for port in self.ports.values():
+            port.timeout_error = SerialTimeoutException
 
 
 @pytest.fixture
@@ -233,8 +274,7 @@ def test_193_bytes_stream_over_serial(u2if):
     assert stream_payload(u2if.port) == buf
     assert not u2if.hid.sent(SPI0_WRITE)
     assert u2if.hid.pending is None  # completion was read
-    assert u2if.port.events[0] == "reset_output_buffer"
-    assert u2if.port.events[-1] == "flush"
+    assert u2if.port.events == ["reset_output_buffer"]
 
 
 # 3
@@ -372,3 +412,103 @@ def test_missing_announce_reply_times_out_before_sending(u2if):
     assert u2if.clock.now - start == pytest.approx(2.0, abs=0.01)
     assert not u2if.port.data
     assert u2if.resets == []
+
+
+# Review of eb307a6, case 1: end past the end of the buffer
+def test_end_past_the_buffer_streams_and_announces_the_bytes_sent(u2if):
+    """CircuitPython slices: bytes(255) with end=256 writes 255 bytes."""
+    u2if.driver.spi_write(bytes(range(255)), end=256)
+    announce = u2if.hid.sent(SPI0_STREAM)[0]
+    assert int.from_bytes(announce[1:5], "little") == 255
+    assert stream_payload(u2if.port) == bytes(range(255))
+    assert u2if.hid.pending is None  # completion was read, no timeout
+
+
+def test_end_past_the_buffer_on_hid_sends_only_real_bytes(u2if):
+    u2if.driver.spi_write(bytes(range(100)), end=101)
+    chunks = u2if.hid.sent(SPI0_WRITE)
+    assert [c[1] for c in chunks] == [61, 39]
+    assert b"".join(c[2 : 2 + c[1]] for c in chunks) == bytes(range(100))
+
+
+# Review of eb307a6, case 2: two boards with the same VID and PID
+def test_streams_to_the_port_on_the_same_board_as_hid(u2if):
+    other = FakeSerial("/dev/other")
+    u2if.ports.add(other, BOARD_B, first=True)
+    u2if.driver.spi_write(bytes(1000))
+    assert not other.data
+    assert stream_payload(u2if.port) == bytes(1000)
+
+
+def test_serial_number_match_ignores_case(u2if):
+    # Windows reports the CDC serial number from the device instance ID, in capitals
+    u2if.ports.listed = [listing(u2if.port, BOARD_A.upper())]
+    u2if.driver.spi_write(bytes(1000))
+    assert stream_payload(u2if.port) == bytes(1000)
+
+
+@pytest.mark.parametrize("hid_serial", [None, ""])
+def test_hid_without_serial_number_falls_back_to_hid(u2if, hid_serial):
+    u2if.hid.serial_number = hid_serial
+    with pytest.warns(UserWarning, match="HID"):
+        u2if.driver.spi_write(bytes(1000))
+    assert not u2if.port.data
+    assert sum(c[1] for c in u2if.hid.sent(SPI0_WRITE)) == 1000
+
+
+def test_only_another_boards_port_falls_back_to_hid(u2if):
+    other = FakeSerial("/dev/other")
+    u2if.ports.listed = []
+    u2if.ports.add(other, BOARD_B)
+    with pytest.warns(UserWarning, match="serial number"):
+        u2if.driver.spi_write(bytes(1000))
+    assert not other.data
+    assert sum(c[1] for c in u2if.hid.sent(SPI0_WRITE)) == 1000
+
+
+def test_neopixel_writes_to_the_port_on_the_same_board_as_hid(u2if):
+    other = FakeSerial("/dev/other")
+    u2if.ports.add(other, BOARD_B, first=True)
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    assert not other.data
+    assert u2if.port.data == bytes(30)
+
+
+def test_neopixel_without_a_matching_port_raises(u2if):
+    u2if.ports.listed = []
+    u2if.ports.add(FakeSerial("/dev/other"), BOARD_B)
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    with pytest.raises(RuntimeError, match="com port"):
+        u2if.driver.neopixel_write(pin, bytes(30))
+
+
+def test_spi_does_not_reuse_a_port_from_another_board(u2if):
+    """A port opened earlier must have been paired too, so SPI can reuse it."""
+    other = FakeSerial("/dev/other")
+    u2if.ports.add(other, BOARD_B, first=True)
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    u2if.driver.spi_write(bytes(1000))
+    assert not other.data
+    assert u2if.port.data == bytes(30) + bytes(1000)
+
+
+# Review of eb307a6, case 3: a stalled serial port
+def test_stalled_serial_write_times_out(u2if):
+    u2if.driver.spi_write(bytes(1000))  # opens the port
+    u2if.port.stalled = True
+    with pytest.raises(TimeoutError):
+        u2if.driver.spi_write(bytes(1000))
+    # 2 s margin + twice the bus time of 1000 bytes at 100 kHz
+    assert u2if.port.write_timeouts[-1] == pytest.approx(2.16)
+    assert u2if.port.write_timeout is None  # restored for NeoPixel writes
+    assert u2if.resets == []
+
+
+def test_stream_write_does_not_wait_for_the_port_to_drain(u2if):
+    """flush() waits for output to drain with no timeout; the completion report
+    from the firmware confirms delivery instead."""
+    u2if.driver.spi_write(bytes(1000))
+    assert "flush" not in u2if.port.events
+    assert u2if.hid.pending is None
