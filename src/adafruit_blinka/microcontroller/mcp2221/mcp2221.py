@@ -71,29 +71,58 @@ class MCP2221:
             self.gpio_set_direction(pin, 1)  # set to INPUT
 
     @staticmethod
-    def _choose_board():
+    def _choose_board(wanted=None, reopening=False):
         """Return the USB serial number of the MCP2221 to open, or None to open
-        the only one plugged in.
+        the only one plugged in when it reports no serial number.
 
         With more than one MCP2221 plugged in, Blinka would open the first one
         it finds, which can change from run to run. BLINKA_MCP2221_SERIAL_NUMBER
-        picks the board instead. Without it, this raises.
+        picks the board instead. Without it, this raises. It also raises when
+        more than one is plugged in and any of them reports no serial number,
+        since then Blinka can't be sure which board is which.
+
+        With one board, its serial number is kept too, so the reopen after the
+        reset stays on it. Before that reopen, this runs again with wanted set
+        to the kept serial number ("" for none) and reopening=True, to raise if
+        a board plugged in during the reset makes the choice ambiguous. The
+        board itself may not be back yet then, so finding no match is fine.
         """
-        boards = {
-            device["path"]: device for device in hid.enumerate(MCP2221.VID, MCP2221.PID)
-        }.values()
-        wanted = os.environ.get(SERIAL_NUMBER_VARIABLE, "").strip()
-        if not wanted and len(boards) <= 1:
-            return None
+
+        def serial_number(device):
+            return (device.get("serial_number") or "").strip()
+
+        boards = list(
+            {
+                device["path"]: device
+                for device in hid.enumerate(MCP2221.VID, MCP2221.PID)
+            }.values()
+        )
+        if wanted is None:
+            wanted = os.environ.get(SERIAL_NUMBER_VARIABLE, "")
+        wanted = wanted.strip()
         matches = [
             device
             for device in boards
-            if wanted
-            and (device.get("serial_number") or "").strip().upper() == wanted.upper()
+            if wanted and serial_number(device).upper() == wanted.upper()
         ]
-        if len(matches) == 1:
-            return matches[0]["serial_number"]
-        if not wanted:
+        unnumbered = len(boards) > 1 and not all(map(serial_number, boards))
+        if not unnumbered:
+            if not wanted and len(boards) <= 1:
+                if boards and serial_number(boards[0]):
+                    return boards[0]["serial_number"]
+                return None
+            if len(matches) == 1:
+                return matches[0]["serial_number"]
+            if reopening and not matches:
+                return None  # the board isn't back yet
+        if unnumbered:
+            problem = (
+                f"Found {len(boards)} MCP2221 boards, and at least one of them "
+                "reports no serial number, so Blinka can't tell them apart. Turn on "
+                f"serial number reporting, then set {SERIAL_NUMBER_VARIABLE} to the "
+                "serial number of the one to use. Found:"
+            )
+        elif not wanted:
             problem = (
                 f"Found {len(boards)} MCP2221 boards. Set {SERIAL_NUMBER_VARIABLE} "
                 "to the serial number of the one to use:"
@@ -112,7 +141,7 @@ class MCP2221:
             f"  MCP2221, serial number {device.get('serial_number') or '(none)'}"
             for device in boards
         )
-        if not all((device.get("serial_number") or "").strip() for device in boards):
+        if not all(map(serial_number, boards)):
             listed += (
                 "\nA board with no serial number needs USB serial number reporting "
                 "turned on first: set bit 7 of chip settings byte 0 in its flash, "
@@ -226,6 +255,8 @@ class MCP2221:
         time.sleep(MCP2221_RESET_DELAY)
         start = time.monotonic()
         while time.monotonic() - start < 5:
+            # a board plugged in during the reset could be reopened instead
+            self._choose_board(self._serial_number or "", reopening=True)
             try:
                 self._open_hid()
             except OSError:
