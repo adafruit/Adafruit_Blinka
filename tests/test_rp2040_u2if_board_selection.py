@@ -38,17 +38,55 @@ class OpenedPort(Exception):
     """Raised by the fake serial.Serial, to stop neopixel_write there."""
 
 
+class FakeHidDevice:
+    """hid.device() stand-in that opens a board the way hidapi does.
+
+    Without a serial number, open() takes the first board listed with the USB
+    VID and PID; with one, the board with that exact serial number.
+    """
+
+    def __init__(self, opens, plugged_in):
+        self.opens = opens
+        self.plugged_in = plugged_in
+        self.board = None
+        self.on_close = None  # runs when the reset closes the device
+
+    def open(self, vid, pid, serial_number=None):
+        """Record the call and pick the board it opens."""
+        self.opens.append(
+            (vid, pid) + (() if serial_number is None else (serial_number,))
+        )
+        for device in self.plugged_in:
+            if (device["vendor_id"], device["product_id"]) == (vid, pid) and (
+                serial_number is None or device["serial_number"] == serial_number
+            ):
+                self.board = device
+                return
+        raise OSError("open failed")
+
+    def close(self):
+        """Close; a test can plug in another board here, during the reset."""
+        self.board = None
+        if self.on_close is not None:
+            self.on_close()
+
+    @staticmethod
+    def write(data):
+        """Accept a report."""
+        return len(data)
+
+    def get_serial_number_string(self):
+        """The open board's USB serial number."""
+        return self.board["serial_number"]
+
+
 @pytest.fixture
 def u2if(monkeypatch):
     """The real driver module with fake hid and pyserial modules."""
     monkeypatch.delenv(VARIABLE, raising=False)
     opens = []
     plugged_in = []
-    device = SimpleNamespace(
-        open=lambda *args: opens.append(args),
-        close=lambda: None,
-        write=len,
-    )
+    device = FakeHidDevice(opens, plugged_in)
     hid = ModuleType("hid")
     hid.device = lambda: device
     hid.enumerate = lambda vid, pid: [
@@ -66,6 +104,7 @@ def u2if(monkeypatch):
 
     serial = ModuleType("serial")
     serial.Serial = open_port
+    serial.SerialException = type("SerialException", (OSError,), {})
     serial.tools = ModuleType("serial.tools")
     serial.tools.list_ports = ModuleType("serial.tools.list_ports")
     serial.tools.list_ports.comports = lambda: [
@@ -80,7 +119,9 @@ def u2if(monkeypatch):
     monkeypatch.setitem(sys.modules, "serial", serial)
     monkeypatch.setitem(sys.modules, "serial.tools", serial.tools)
     monkeypatch.setitem(sys.modules, "serial.tools.list_ports", serial.tools.list_ports)
-    return SimpleNamespace(module=module, opens=opens, plugged_in=plugged_in)
+    return SimpleNamespace(
+        module=module, opens=opens, plugged_in=plugged_in, device=device
+    )
 
 
 def open_pico(u2if):
@@ -103,10 +144,38 @@ def two_picos(u2if):
         [board("/dev/k", "0xDF63C85747231D25", (0x239A, 0x0105), "KB2040 U2IF")],
     ],
 )
-def test_one_board_of_this_usb_id_opens_as_before(u2if, others):
+def test_one_board_of_this_usb_id_opens_by_its_serial_number(u2if, others):
     u2if.plugged_in.extend([board("/dev/a", A)] + others)
     open_pico(u2if)
+    assert u2if.opens == [PICO + (A,), PICO + (A,)]
+
+
+@pytest.mark.parametrize("serial_number", [None, ""])
+def test_one_board_without_serial_number_opens_as_before(u2if, serial_number):
+    u2if.plugged_in.append(board("/dev/a", serial_number))
+    open_pico(u2if)
     assert u2if.opens == [PICO, PICO]
+
+
+def test_board_plugged_in_after_open_does_not_get_neopixel_data(u2if):
+    """Review case: one board at startup, variable unset, and a second board
+    with the same USB ID listed first before the first NeoPixel write."""
+    u2if.plugged_in.append(board("/dev/a", A))
+    driver = open_pico(u2if)
+    u2if.plugged_in.insert(0, board("/dev/b", B))
+    with pytest.raises(OpenedPort, match="/dev/a"):
+        driver.neopixel_write(None, b"\0\0\0")
+
+
+def test_board_plugged_in_during_reset_does_not_get_reopened(u2if):
+    """Review case: a second board listed first appears during the startup
+    reset, between closing the HID device and opening it again."""
+    u2if.plugged_in.append(board("/dev/a", A))
+    u2if.device.on_close = lambda: u2if.plugged_in.insert(0, board("/dev/b", B))
+    driver = open_pico(u2if)
+    assert u2if.device.get_serial_number_string() == A
+    with pytest.raises(OpenedPort, match="/dev/a"):
+        driver.neopixel_write(None, b"\0\0\0")
 
 
 def test_two_boards_without_variable_fail(u2if):
