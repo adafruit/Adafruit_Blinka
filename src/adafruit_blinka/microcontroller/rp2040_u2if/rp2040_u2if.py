@@ -8,8 +8,26 @@ import os
 import time
 import hid
 
+# Picks the board when more than one with the same USB VID and PID is plugged in
+SERIAL_NUMBER_VARIABLE = "BLINKA_U2IF_SERIAL_NUMBER"
+
 # Use to set delay between reset and device reopen. if negative, don't reset at all
 RP2040_U2IF_RESET_DELAY = float(os.environ.get("RP2040_U2IF_RESET_DELAY", 1))
+
+
+def _same_serial_number(first, second):
+    """Compare USB serial numbers, ignoring case and a leading 0x.
+
+    Windows reports a serial port's serial number from the device instance ID,
+    in capitals, so the u2if "0xE661..." can come back as "0XE661...".
+    """
+
+    def normalize(serial_number):
+        serial_number = (serial_number or "").strip().upper()
+        return serial_number[2:] if serial_number.startswith("0X") else serial_number
+
+    return normalize(first) != "" and normalize(first) == normalize(second)
+
 
 # pylint: disable=import-outside-toplevel,too-many-branches,too-many-statements
 # pylint: disable=too-many-arguments,too-many-function-args, too-many-public-methods
@@ -75,6 +93,7 @@ class RP2040_u2if:
     def __init__(self):
         self._vid = None
         self._pid = None
+        self._serial_number = None
         self._hid = None
         self._opened = False
         self._i2c_index = None
@@ -103,7 +122,7 @@ class RP2040_u2if:
         start = time.monotonic()
         while time.monotonic() - start < 5:
             try:
-                self._hid.open(self._vid, self._pid)
+                self._open_hid()
             except OSError:
                 time.sleep(0.1)
                 continue
@@ -113,15 +132,66 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     # MISC
     # ----------------------------------------------------------------
+    @staticmethod
+    def _choose_board(vid, pid):
+        """Return the USB serial number of the board to open, or None to open
+        the only board with this USB VID and PID when it has no serial number.
+
+        With more than one board of this USB ID plugged in, Blinka would open
+        the first one it finds, which can change from run to run, and could
+        use the serial port of a different board. BLINKA_U2IF_SERIAL_NUMBER
+        picks the board instead. Without it, this raises.
+
+        With one board, its serial number is kept too, so the reopen after the
+        reset stays on it if another board is plugged in meanwhile.
+
+        Only boards with this USB ID are counted. With boards of other types
+        also plugged in, platformdetect chooses which type Blinka opens, so
+        the same set of boards can fail on one run and open on the next.
+        """
+        boards = {device["path"]: device for device in hid.enumerate(vid, pid)}
+        wanted = os.environ.get(SERIAL_NUMBER_VARIABLE, "").strip()
+        if not wanted and len(boards) <= 1:
+            only = next(iter(boards.values()), {})
+            return only.get("serial_number") or None
+        for device in boards.values():
+            if _same_serial_number(device.get("serial_number"), wanted):
+                return device["serial_number"]
+        usb_id = f"{vid:04x}:{pid:04x}"
+        if wanted:
+            problem = (
+                f"{SERIAL_NUMBER_VARIABLE} is {wanted}, but no u2if board with "
+                f"USB ID {usb_id} has that serial number. Found:"
+            )
+        else:
+            problem = (
+                f"Found {len(boards)} u2if boards with USB ID {usb_id}. Set "
+                f"{SERIAL_NUMBER_VARIABLE} to the serial number of the one to use:"
+            )
+        listed = "\n".join(
+            f"  {device.get('product_string') or 'u2if'}, "
+            f"serial number {device.get('serial_number') or '(none)'}"
+            for device in boards.values()
+        )
+        raise RuntimeError(f"{problem}\n{listed}")
+
+    def _open_hid(self):
+        """Open the chosen board, or the only one with this USB VID and PID."""
+        if self._serial_number:
+            self._hid.open(self._vid, self._pid, self._serial_number)
+        else:
+            self._hid.open(self._vid, self._pid)
+
     def open(self, vid, pid):
         """Open HID interface for given USB VID and PID."""
 
         if self._opened:
             return
+        self._serial_number = self._choose_board(vid, pid)
         self._vid = vid
         self._pid = pid
         self._hid = hid.device()
-        self._hid.open(self._vid, self._pid)
+        self._open_hid()
         if RP2040_U2IF_RESET_DELAY >= 0:
             self._reset()
         self._opened = True
@@ -430,22 +500,53 @@ class RP2040_u2if:
         raise NotImplementedError("SPI write_readinto Not implemented")
 
     # ----------------------------------------------------------------
+    # USB SERIAL PORT
+    # ----------------------------------------------------------------
+    def _hid_serial_number(self):
+        """USB serial number of the open HID device, or None if it has none."""
+        try:
+            return self._hid.get_serial_number_string() or None
+        except (OSError, ValueError):
+            return None
+
+    def _open_serial(self):
+        """Open the u2if CDC data port on the same board as the HID device.
+
+        With two boards sharing a USB VID and PID, the first matching serial
+        port can be on the other board, so the port must also have the HID
+        device's USB serial number.
+        Returns None once self._serial is open, otherwise why it can't be.
+        """
+        if self._serial is not None:
+            return None
+        try:
+            import serial
+            import serial.tools.list_ports
+        except ImportError:
+            return "pyserial is not installed"
+        serial_number = self._hid_serial_number()
+        if serial_number is None:
+            return "the HID device reports no USB serial number"
+        for port in serial.tools.list_ports.comports():
+            if (port.vid, port.pid) == (self._vid, self._pid) and _same_serial_number(
+                port.serial_number, serial_number
+            ):
+                try:
+                    self._serial = serial.Serial(port.device)
+                except (OSError, serial.SerialException) as err:
+                    return f"cannot open {port.device}: {err}"
+                return None
+        return f"no serial port with USB serial number {serial_number}"
+
+    # ----------------------------------------------------------------
     # NEOPIXEL
     # ----------------------------------------------------------------
     def neopixel_write(self, gpio, buf):
         """NeoPixel write."""
-        # open serial (data is sent over this)
-        if self._serial is None:
-            import serial
-            import serial.tools.list_ports
-
-            ports = serial.tools.list_ports.comports()
-            for port in ports:
-                if port.vid == self._vid and port.pid == self._pid:
-                    self._serial = serial.Serial(port.device)
-                    break
-        if self._serial is None:
-            raise RuntimeError("Could not find Pico com port.")
+        # open serial (data is sent over this), on the same board as HID
+        problem = self._open_serial()
+        if problem is not None:
+            raise RuntimeError(f"Could not find Pico com port ({problem}).")
 
         # init
         if not self._neopixel_initialized:
