@@ -143,42 +143,6 @@ class RP2040_u2if:
             if resp and resp[0] == report_id:
                 return resp
 
-    def _hid_serial_number(self):
-        """USB serial number of the open HID device, or None if it has none."""
-        try:
-            return self._hid.get_serial_number_string() or None
-        except (OSError, ValueError):
-            return None
-
-    def _open_serial(self):
-        """Open the u2if CDC data port on the same board as the HID device.
-
-        With two boards sharing a USB VID and PID, the first matching serial
-        port can be on the other board, so the port must also have the HID
-        device's USB serial number.
-        Returns None once self._serial is open, otherwise why it can't be.
-        """
-        if self._serial is not None:
-            return None
-        try:
-            import serial
-            import serial.tools.list_ports
-        except ImportError:
-            return "pyserial is not installed"
-        serial_number = self._hid_serial_number()
-        if serial_number is None:
-            return "the HID device reports no USB serial number"
-        for port in serial.tools.list_ports.comports():
-            if (port.vid, port.pid) == (self._vid, self._pid) and _same_serial_number(
-                port.serial_number, serial_number
-            ):
-                try:
-                    self._serial = serial.Serial(port.device)
-                except (OSError, serial.SerialException) as err:
-                    return f"cannot open {port.device}: {err}"
-                return None
-        return f"no serial port with USB serial number {serial_number}"
-
     def _stream_port(self):
         """The CDC port for streamed writes, or None to use HID instead.
 
@@ -588,6 +552,45 @@ class RP2040_u2if:
     ):
         """SPI write and readinto."""
         raise NotImplementedError("SPI write_readinto Not implemented")
+
+    # ----------------------------------------------------------------
+    # USB SERIAL PORT
+    # ----------------------------------------------------------------
+    def _hid_serial_number(self):
+        """USB serial number of the open HID device, or None if it has none."""
+        try:
+            return self._hid.get_serial_number_string() or None
+        except (OSError, ValueError):
+            return None
+
+    def _open_serial(self):
+        """Open the u2if CDC data port on the same board as the HID device.
+
+        With two boards sharing a USB VID and PID, the first matching serial
+        port can be on the other board, so the port must also have the HID
+        device's USB serial number.
+        Returns None once self._serial is open, otherwise why it can't be.
+        """
+        if self._serial is not None:
+            return None
+        try:
+            import serial
+            import serial.tools.list_ports
+        except ImportError:
+            return "pyserial is not installed"
+        serial_number = self._hid_serial_number()
+        if serial_number is None:
+            return "the HID device reports no USB serial number"
+        for port in serial.tools.list_ports.comports():
+            if (port.vid, port.pid) == (self._vid, self._pid) and _same_serial_number(
+                port.serial_number, serial_number
+            ):
+                try:
+                    self._serial = serial.Serial(port.device)
+                except (OSError, serial.SerialException) as err:
+                    return f"cannot open {port.device}: {err}"
+                return None
+        return f"no serial port with USB serial number {serial_number}"
 
     # ----------------------------------------------------------------
     # NEOPIXEL
