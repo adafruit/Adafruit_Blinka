@@ -77,9 +77,11 @@ class MCP2221:
 
         With more than one MCP2221 plugged in, Blinka would open the first one
         it finds, which can change from run to run. BLINKA_MCP2221_SERIAL_NUMBER
-        picks the board instead. Without it, this raises. It also raises when
-        more than one is plugged in and any of them reports no serial number,
-        since then Blinka can't be sure which board is which.
+        picks the board instead. Without it, this raises. A serial number that
+        exactly one board has always picks that board, since hidapi opens it by
+        that serial number. Otherwise this also raises when more than one is
+        plugged in and any of them reports no serial number, since then Blinka
+        can't be sure which board is which.
 
         With one board, its serial number is kept too, so the reopen after the
         reset stays on it. Before that reopen, this runs again with wanted set
@@ -105,14 +107,16 @@ class MCP2221:
             for device in boards
             if wanted and serial_number(device).upper() == wanted.upper()
         ]
+        if len(matches) == 1:
+            return matches[0]["serial_number"]
+        if reopening and wanted and not matches:
+            return None  # the board isn't back yet
         unnumbered = len(boards) > 1 and not all(map(serial_number, boards))
         if not unnumbered:
             if not wanted and len(boards) <= 1:
                 if boards and serial_number(boards[0]):
                     return boards[0]["serial_number"]
                 return None
-            if len(matches) == 1:
-                return matches[0]["serial_number"]
             if reopening and not matches:
                 return None  # the board isn't back yet
         if unnumbered:
@@ -149,6 +153,14 @@ class MCP2221:
                 "Flash Data command (0xB1) over HID."
             )
         raise RuntimeError(f"{problem}\n{listed}")
+
+    @staticmethod
+    def _only_numbered_boards_listed():
+        """Whether MCP2221 boards are listed and all report a serial number."""
+        boards = hid.enumerate(MCP2221.VID, MCP2221.PID)
+        return bool(boards) and all(
+            (device.get("serial_number") or "").strip() for device in boards
+        )
 
     def _open_hid(self):
         """Open the chosen board, or the only MCP2221 plugged in."""
@@ -257,6 +269,11 @@ class MCP2221:
         while time.monotonic() - start < 5:
             # a board plugged in during the reset could be reopened instead
             self._choose_board(self._serial_number or "", reopening=True)
+            if not self._serial_number and self._only_numbered_boards_listed():
+                # This board has no serial number, so a board that has one is
+                # another board. Opening by VID and PID now would take it.
+                time.sleep(0.1)
+                continue
             try:
                 self._open_hid()
             except OSError:
