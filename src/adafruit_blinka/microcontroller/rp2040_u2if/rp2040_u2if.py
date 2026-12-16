@@ -4,6 +4,7 @@
 """Helper class for use with RP2040 running u2if firmware"""
 # https://github.com/execuc/u2if
 
+import math
 import os
 import time
 import warnings
@@ -160,6 +161,15 @@ class RP2040_u2if:
                 warnings.warn(f"u2if: large writes will use HID ({problem}).")
         return self._serial
 
+    def _set_write_timeout(self, timeout):
+        """Set the CDC port's write timeout only when it changes.
+
+        pyserial reconfigures an open port on every set, even to the same
+        value. On Windows that took about 15 ms each time.
+        """
+        if self._serial.write_timeout != timeout:
+            self._serial.write_timeout = timeout
+
     def _serial_write(self, buf, timeout):
         """Send stream data over the CDC port, giving up after timeout seconds.
 
@@ -169,7 +179,10 @@ class RP2040_u2if:
         import serial
 
         port = self._serial
-        port.write_timeout = timeout
+        # Whole seconds, so writes of other sizes at the same clock reuse the
+        # timeout already set instead of reconfiguring the port.
+        timeout = math.ceil(timeout)
+        self._set_write_timeout(timeout)
         try:
             port.write(buf)
             if len(buf) % 64 == 0:
@@ -178,10 +191,8 @@ class RP2040_u2if:
                 port.write(b"\x00")
         except serial.SerialTimeoutException as err:
             raise TimeoutError(
-                f"u2if: serial port took over {timeout:.1f} s to accept the data"
+                f"u2if: serial port took over {timeout} s to accept the data"
             ) from err
-        finally:
-            port.write_timeout = None  # NeoPixel writes expect blocking writes
 
     def _stream_write(self, cmd_id, header, payload, timeout):
         """Announce a write over HID, send its data over CDC, wait for completion.
@@ -543,9 +554,9 @@ class RP2040_u2if:
         if self._spi_index is None:
             raise RuntimeError("SPI bus not initialized.")
 
-        end = end if end else len(buffer)
-        # Slice like CircuitPython: an end past the buffer sends what is there,
-        # so the byte counts sent to the firmware come from the data itself.
+        # Slice like CircuitPython: end=None means the end of the buffer, end=0
+        # sends nothing, and an end past the buffer sends what is there, so the
+        # byte counts sent to the firmware come from the data itself.
         data = bytes(buffer[start:end])
 
         nbytes = len(data)
@@ -696,7 +707,8 @@ class RP2040_u2if:
                 )
             else:
                 raise RuntimeError("Neopixel write error.")
-        # buffer is sent over serial
+        # buffer is sent over serial, blocking, as before streamed SPI writes
+        self._set_write_timeout(None)
         self._serial.write(buf)
         # hack (see u2if)
         if len(buf) % 64 == 0:

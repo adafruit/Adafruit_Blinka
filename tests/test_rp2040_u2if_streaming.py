@@ -56,10 +56,23 @@ class FakeSerial:
         self.writes = []
         self.events = []
         self.write_error = None
-        self.write_timeout = None  # pyserial's default: write() blocks
+        self._write_timeout = None  # pyserial's default: write() blocks
         self.write_timeouts = []
+        self.timeout_sets = []  # each set reconfigures the port in pyserial
         self.stalled = False  # the board stops reading the port
         self.timeout_error = TimeoutError  # replaced by FakePorts.install
+
+    @property
+    def write_timeout(self):
+        """pyserial's getter returns the stored value without touching the port."""
+        return self._write_timeout
+
+    @write_timeout.setter
+    def write_timeout(self, timeout):
+        """pyserial reconfigures an open port on every set, even to the same
+        value; on Windows that costs about 15 ms."""
+        self.timeout_sets.append(timeout)
+        self._write_timeout = timeout
 
     def write(self, data):
         """Record bytes; optionally fail like a disconnected or stalled port."""
@@ -500,9 +513,9 @@ def test_stalled_serial_write_times_out(u2if):
     u2if.port.stalled = True
     with pytest.raises(TimeoutError):
         u2if.driver.spi_write(bytes(1000))
-    # 2 s margin + twice the bus time of 1000 bytes at 100 kHz
-    assert u2if.port.write_timeouts[-1] == pytest.approx(2.16)
-    assert u2if.port.write_timeout is None  # restored for NeoPixel writes
+    # 2 s margin + twice the bus time of 1000 bytes at 100 kHz is 2.16 s,
+    # rounded up to whole seconds so writes of other sizes reuse it
+    assert u2if.port.write_timeouts[-1] == 3
     assert u2if.resets == []
 
 
@@ -512,3 +525,76 @@ def test_stream_write_does_not_wait_for_the_port_to_drain(u2if):
     u2if.driver.spi_write(bytes(1000))
     assert "flush" not in u2if.port.events
     assert u2if.hid.pending is None
+
+
+# Review of 1b4a96c, case 1: setting write_timeout reconfigures the port, which
+# took about 30 ms per streamed write on Windows (set, then cleared)
+def test_streamed_writes_set_write_timeout_once(u2if):
+    u2if.driver.spi_configure(24_000_000)
+    for size in (193, 512, 1024, 8000, 193):
+        u2if.driver.spi_write(bytes(size))
+    assert u2if.port.timeout_sets == [3]
+    assert u2if.port.write_timeouts == [3] * len(u2if.port.write_timeouts)
+
+
+def test_a_slower_write_raises_the_timeout_once(u2if):
+    u2if.driver.spi_configure(100_000)
+    u2if.driver.spi_write(bytes(1000))  # 2.16 s
+    u2if.driver.spi_write(bytes(115_200))  # 20.4 s
+    u2if.driver.spi_write(bytes(115_200))
+    assert u2if.port.timeout_sets == [3, 21]
+
+
+def test_neopixel_writes_block_after_a_streamed_write(u2if):
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    u2if.driver.spi_write(bytes(1000))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    assert u2if.port.write_timeouts[-2:] == [None, None]
+    assert u2if.port.timeout_sets == [3, None]
+
+
+def test_neopixel_alone_never_sets_write_timeout(u2if):
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    assert u2if.port.timeout_sets == []
+    assert u2if.port.write_timeouts == [None, None]
+
+
+def test_streamed_write_after_neopixel_is_bounded_again(u2if):
+    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
+    u2if.driver.spi_write(bytes(1000))
+    u2if.driver.neopixel_write(pin, bytes(30))
+    u2if.port.stalled = True
+    with pytest.raises(TimeoutError):
+        u2if.driver.spi_write(bytes(1000))
+    assert u2if.port.timeout_sets == [3, None, 3]
+
+
+# Review of 1b4a96c, case 2: an explicit end=0 writes nothing
+@pytest.mark.parametrize("size", [100, 1000])  # HID path, streamed path
+def test_end_zero_writes_nothing(u2if, size):
+    u2if.driver.spi_write(bytes(size), end=0)
+    assert not u2if.hid.sent(SPI0_WRITE)
+    assert not u2if.hid.sent(SPI0_STREAM)
+    assert not u2if.port.data
+
+
+@pytest.mark.parametrize("size", [100, 1000])
+def test_start_equal_to_end_writes_nothing(u2if, size):
+    u2if.driver.spi_write(bytes(size), start=50, end=50)
+    assert not u2if.hid.sent(SPI0_WRITE)
+    assert not u2if.hid.sent(SPI0_STREAM)
+    assert not u2if.port.data
+
+
+@pytest.mark.parametrize("size", [100, 1000])
+def test_end_none_writes_from_start_to_the_end(u2if, size):
+    buf = bytes(i & 0xFF for i in range(size))
+    u2if.driver.spi_write(buf, start=5)
+    if size > 192:
+        assert stream_payload(u2if.port) == buf[5:]
+    else:
+        chunks = u2if.hid.sent(SPI0_WRITE)
+        assert b"".join(c[2 : 2 + c[1]] for c in chunks) == buf[5:]
