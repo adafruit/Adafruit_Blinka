@@ -51,7 +51,8 @@ class RecordingHID:
         """There is no native handle or physical device."""
         self.opened = False
 
-    def get_serial_number_string(self):
+    @staticmethod
+    def get_serial_number_string():
         """The mock adapter has USB serial reporting disabled."""
         return ""
 

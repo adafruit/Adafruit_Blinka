@@ -64,6 +64,9 @@ class MCP2221:
         # make sure the device gets closed before exit
         atexit.register(self.close)
         if MCP2221_RESET_DELAY >= 0:
+            if self._serial_number is None:
+                # The adapter may have appeared between enumeration and open.
+                self._serial_number = self._opened_serial_number()
             self._reset()
         self._gp_config = [0x07] * 4  # "don't care" initial value
         for pin in range(4):
@@ -72,8 +75,10 @@ class MCP2221:
 
     @staticmethod
     def _choose_board(wanted=None, reopening=False):
-        """Return the USB serial number of the MCP2221 to open, or None to open
-        the only one plugged in when it reports no serial number.
+        """Return the USB serial number of the MCP2221 to open.
+
+        At startup, an empty string identifies a listed adapter with no serial
+        number. None means no adapter was listed.
 
         With more than one MCP2221 plugged in, Blinka would open the first one
         it finds, which can change from run to run. BLINKA_MCP2221_SERIAL_NUMBER
@@ -119,7 +124,7 @@ class MCP2221:
             if not wanted and len(boards) <= 1:
                 if boards and serial_number(boards[0]):
                     return boards[0]["serial_number"]
-                return None
+                return "" if boards else None
             if reopening and not matches:
                 return None  # the board isn't back yet
         if unnumbered:
@@ -301,12 +306,12 @@ class MCP2221:
         raise OSError("open failed")
 
     def _opened_serial_number(self):
-        """USB serial number of the open board, or "" if it has none or it
-        can't be read (then the board is taken to be the one expected)."""
+        """Return the open adapter's USB serial, or an empty string if unavailable."""
         try:
-            return (self._hid.get_serial_number_string() or "").strip()
+            serial_number = self._hid.get_serial_number_string() or ""
         except (OSError, ValueError):
             return ""
+        return serial_number if serial_number.strip() else ""
 
     # ----------------------------------------------------------------
     # GPIO

@@ -35,6 +35,7 @@ class FakeHID:
         self.opened = None  # the board the open handle is on
         self.slip_in = []  # listed first for the next open only, after any check
         self.serial_error = None  # raised by get_serial_number_string()
+        self.reset_write_result = 65
 
     def open(self, *args):
         """Record the arguments the driver opened the board with.
@@ -70,8 +71,10 @@ class FakeHID:
             on_close()
 
     def write(self, report):
-        """Accept the whole report."""
+        """Record the command and return the configured result for reset."""
         self.last_command = report[1]
+        if self.last_command == 0x70:
+            return self.reset_write_result
         return len(report)
 
     def read(self, length):
@@ -199,6 +202,36 @@ def test_board_plugged_in_during_reset_is_not_reopened(load):
     first appears while the startup reset has the first one closed."""
     device = load([board(A)], reset=True, during_reset=[board(B)])
     assert device.opens == [MCP2221 + (A,), MCP2221 + (A,)]
+
+
+@pytest.mark.parametrize("reset_write_result", [65, -1], ids=["complete", "windows"])
+def test_numbered_board_appearing_during_initial_open_reopens_by_serial(
+    load, reset_write_result
+):
+    """A board arriving after an empty scan is identified from the open handle."""
+    serial_number = f" {A} "
+    adapter = board(serial_number)
+    device = FakeHID()
+    device.slip_in = [adapter]
+    device.reset_write_result = reset_write_result
+
+    load([], reset=True, reset_phases=[[board(B), adapter]], device=device)
+
+    assert device.opens == [MCP2221, MCP2221 + (serial_number,)]
+    assert device.opened_paths == [adapter["path"], adapter["path"]]
+
+
+def test_numbered_board_is_not_adopted_after_an_unnumbered_board_is_listed(load):
+    """A known unnumbered board remains the expected target of the reset."""
+    adapter = board("", b"/dev/unnumbered")
+    numbered = board(B)
+    device = FakeHID()
+    device.slip_in = [numbered]
+
+    with pytest.raises(OSError, match="open failed"):
+        load([adapter], reset=True, reset_phases=[[numbered]], device=device)
+    assert device.opened_paths == [numbered["path"]]
+    assert device.last_command == 0x70
 
 
 def test_board_with_the_same_serial_number_during_reset_fails(load):
