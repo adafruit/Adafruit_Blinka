@@ -51,6 +51,11 @@ class RecordingHID:
         """There is no native handle or physical device."""
         self.opened = False
 
+    @staticmethod
+    def get_serial_number_string():
+        """The mock adapter has USB serial reporting disabled."""
+        return ""
+
     def write(self, report):
         """Record complete outgoing reports and return hidapi's byte count."""
         assert self.opened
@@ -96,6 +101,7 @@ def backend(monkeypatch):
     device = RecordingHID()
     hid = ModuleType("hid")
     hid.device = lambda: device
+    hid.enumerate = lambda vendor_id, product_id: []
     exit_handlers = []
     isolated_atexit = ModuleType("atexit")
 

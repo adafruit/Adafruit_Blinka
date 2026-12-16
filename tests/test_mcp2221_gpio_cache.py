@@ -94,6 +94,7 @@ def backend(monkeypatch):
     device = RecordingHID()
     hid = ModuleType("hid")
     hid.device = lambda: device
+    hid.enumerate = lambda vendor_id, product_id: []
     exit_handlers = []
     isolated_atexit = ModuleType("atexit")
 
