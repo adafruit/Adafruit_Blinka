@@ -4,8 +4,10 @@
 """Helper class for use with RP2040 running u2if firmware"""
 # https://github.com/execuc/u2if
 
+import math
 import os
 import time
+import warnings
 import hid
 
 # Picks the board when more than one with the same USB VID and PID is plugged in
@@ -31,6 +33,7 @@ def _same_serial_number(first, second):
 
 # pylint: disable=import-outside-toplevel,too-many-branches,too-many-statements
 # pylint: disable=too-many-arguments,too-many-function-args, too-many-public-methods
+# pylint: disable=too-many-instance-attributes
 
 
 class RP2040_u2if:
@@ -39,6 +42,13 @@ class RP2040_u2if:
     # MISC
     RESP_OK = 0x01
     SYS_RESET = 0x10
+
+    # Writes larger than this many bytes go over the USB serial (CDC) port.
+    STREAM_THRESHOLD = 3 * 64
+    # Seconds to wait for the immediate reply to a stream announcement.
+    STREAM_ANNOUNCE_TIMEOUT = 2.0
+    # Seconds added to twice the expected bus time when waiting for completion.
+    STREAM_TIMEOUT_MARGIN = 2.0
 
     # GPIO
     GPIO_INIT_PIN = 0x20
@@ -99,6 +109,8 @@ class RP2040_u2if:
         self._i2c_index = None
         self._spi_index = None
         self._serial = None
+        self._serial_unavailable = False
+        self._spi_baudrate = None  # sizes the streamed-write completion timeout
         self._neopixel_initialized = False
         self._uart_rx_buffer = None
 
@@ -114,6 +126,91 @@ class RP2040_u2if:
             # return is 64 byte response report
             return self._hid.read(64)
         return None
+
+    def _hid_read_until(self, report_id, timeout=None):
+        """Read HID reports until one with report_id arrives, skipping others.
+
+        timeout is in seconds; None waits forever, like the rest of the driver.
+        Raises TimeoutError when the deadline passes.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if deadline is None:
+                resp = self._hid.read(64)
+            else:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise TimeoutError(
+                        f"u2if: no 0x{report_id:02X} report within {timeout:.1f} s"
+                    )
+                # hidapi returns an empty list when the timeout expires
+                resp = self._hid.read(64, remaining_ms)
+            if resp and resp[0] == report_id:
+                return resp
+
+    def _stream_port(self):
+        """The CDC port for streamed writes, or None to use HID instead.
+
+        A failure is remembered, and warned about once, so later writes go
+        straight to HID.
+        """
+        if self._serial is None and not self._serial_unavailable:
+            problem = self._open_serial()
+            if problem is not None:
+                self._serial_unavailable = True
+                warnings.warn(f"u2if: large writes will use HID ({problem}).")
+        return self._serial
+
+    def _set_write_timeout(self, timeout):
+        """Set the CDC port's write timeout only when it changes.
+
+        pyserial reconfigures an open port on every set, even to the same
+        value. On Windows that took about 15 ms each time.
+        """
+        if self._serial.write_timeout != timeout:
+            self._serial.write_timeout = timeout
+
+    def _serial_write(self, buf, timeout):
+        """Send stream data over the CDC port, giving up after timeout seconds.
+
+        There is no flush(): it waits for the output to drain with no time
+        limit. The firmware's completion report confirms delivery instead.
+        """
+        import serial
+
+        port = self._serial
+        # Whole seconds, so writes of other sizes at the same clock reuse the
+        # timeout already set instead of reconfiguring the port.
+        timeout = math.ceil(timeout)
+        self._set_write_timeout(timeout)
+        try:
+            port.write(buf)
+            if len(buf) % 64 == 0:
+                # u2if firmware quirk: a transfer that is a multiple of 64 bytes
+                # can be left pending, so add a byte. The firmware discards it.
+                port.write(b"\x00")
+        except serial.SerialTimeoutException as err:
+            raise TimeoutError(
+                f"u2if: serial port took over {timeout} s to accept the data"
+            ) from err
+
+    def _stream_write(self, cmd_id, header, payload, timeout):
+        """Announce a write over HID, send its data over CDC, wait for completion.
+
+        timeout (seconds) bounds the serial write and, separately, the wait for
+        the completion report.
+        Returns None if the serial port can't be used (nothing was sent),
+        otherwise whether the firmware reported success.
+        """
+        if self._stream_port() is None:
+            return None
+        self._serial.reset_output_buffer()
+        self._hid_xfer(bytes([cmd_id]) + header, False)
+        resp = self._hid_read_until(cmd_id, self.STREAM_ANNOUNCE_TIMEOUT)
+        if resp[1] != self.RESP_OK:
+            raise RuntimeError("u2if stream announce error")
+        self._serial_write(payload, timeout)
+        return self._hid_read_until(cmd_id, timeout)[1] == self.RESP_OK
 
     def _reset(self):
         self._hid_xfer(bytes([self.SYS_RESET]), False)
@@ -444,6 +541,7 @@ class RP2040_u2if:
         )
         if resp[1] != self.RESP_OK:
             raise RuntimeError("SPI init error.")
+        self._spi_baudrate = baudrate
 
     def spi_set_port(self, index):
         """Set SPI port."""
@@ -456,19 +554,41 @@ class RP2040_u2if:
         if self._spi_index is None:
             raise RuntimeError("SPI bus not initialized.")
 
-        end = end if end else len(buffer)
+        # Slice like CircuitPython: end=None means the end of the buffer, end=0
+        # sends nothing, and an end past the buffer sends what is there, so the
+        # byte counts sent to the firmware come from the data itself.
+        data = bytes(buffer[start:end])
+
+        nbytes = len(data)
+        if nbytes > self.STREAM_THRESHOLD:
+            stream_cmd = (
+                self.SPI0_WRITE_FROM_UART
+                if self._spi_index == 0
+                else self.SPI1_WRITE_FROM_UART
+            )
+            # Assume Blinka's 100 kHz default if the bus was never configured.
+            # Twice the bus time, because the real clock can be below the request.
+            baudrate = self._spi_baudrate or 100_000
+            timeout = self.STREAM_TIMEOUT_MARGIN + 2 * nbytes * 8 / baudrate
+            done = self._stream_write(
+                stream_cmd,
+                nbytes.to_bytes(4, byteorder="little"),
+                data,
+                timeout,
+            )
+            if done is True:
+                return
+            if done is False:
+                raise RuntimeError("SPI write error")
+            # done is None: no usable serial port, so send it over HID
 
         write_cmd = self.SPI0_WRITE if self._spi_index == 0 else self.SPI1_WRITE
 
-        while (end - start) > 0:
-            remain_bytes = end - start
-            chunk = min(remain_bytes, 64 - 3)
-            resp = self._hid_xfer(
-                bytes([write_cmd, chunk]) + buffer[start : (start + chunk)], True
-            )
+        for offset in range(0, nbytes, 64 - 3):
+            chunk = data[offset : offset + 64 - 3]
+            resp = self._hid_xfer(bytes([write_cmd, len(chunk)]) + chunk, True)
             if resp[1] != self.RESP_OK:
                 raise RuntimeError("SPI write error")
-            start += chunk
 
     def spi_readinto(self, buffer, *, start=0, end=None, write_value=0):
         """SPI readinto."""
@@ -587,7 +707,8 @@ class RP2040_u2if:
                 )
             else:
                 raise RuntimeError("Neopixel write error.")
-        # buffer is sent over serial
+        # buffer is sent over serial, blocking, as before streamed SPI writes
+        self._set_write_timeout(None)
         self._serial.write(buf)
         # hack (see u2if)
         if len(buf) % 64 == 0:
