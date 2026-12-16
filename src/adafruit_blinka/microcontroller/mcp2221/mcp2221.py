@@ -84,10 +84,13 @@ class MCP2221:
         can't be sure which board is which.
 
         With one board, its serial number is kept too, so the reopen after the
-        reset stays on it. Before that reopen, this runs again with wanted set
-        to the kept serial number ("" for none) and reopening=True, to raise if
-        a board plugged in during the reset makes the choice ambiguous. The
-        board itself may not be back yet then, so finding no match is fine.
+        reset stays on it. A board with no serial number can't be told apart
+        from another board without one, so its reopen only makes sure it isn't
+        a board that has a serial number. Before that reopen, this runs again
+        with wanted set to the kept serial number ("" for none) and
+        reopening=True, to raise if a board plugged in during the reset makes
+        the choice ambiguous. The board itself may not be back yet then, so
+        finding no match is fine.
         """
 
         def serial_number(device):
@@ -280,8 +283,22 @@ class MCP2221:
                 # try again
                 time.sleep(0.1)
                 continue
+            if not self._serial_number and self._opened_serial_number():
+                # A board with a serial number appeared after the check above
+                # and the open by VID and PID took it. It can't be this board.
+                self._hid.close()
+                time.sleep(0.1)
+                continue
             return
         raise OSError("open failed")
+
+    def _opened_serial_number(self):
+        """USB serial number of the open board, or "" if it has none or it
+        can't be read (then the board is taken to be the one expected)."""
+        try:
+            return (self._hid.get_serial_number_string() or "").strip()
+        except (OSError, ValueError):
+            return ""
 
     # ----------------------------------------------------------------
     # GPIO

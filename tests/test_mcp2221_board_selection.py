@@ -31,6 +31,10 @@ class FakeHID:
         self.on_close = None  # runs when the startup reset closes the device
         self.listed = None  # set by reset_phases: open only a listed board
         self.opened_paths = []
+        self.closed_paths = []
+        self.opened = None  # the board the open handle is on
+        self.slip_in = []  # listed first for the next open only, after any check
+        self.serial_error = None  # raised by get_serial_number_string()
 
     def open(self, *args):
         """Record the arguments the driver opened the board with.
@@ -42,15 +46,25 @@ class FakeHID:
         self.opens.append(args)
         if self.listed is None:
             return
-        boards = self.listed()
+        boards, self.slip_in = self.slip_in + self.listed(), []
         if len(args) > 2:
             boards = [entry for entry in boards if entry["serial_number"] == args[2]]
         if not boards:
             raise OSError("open failed")
+        self.opened = boards[0]
         self.opened_paths.append(boards[0]["path"])
+
+    def get_serial_number_string(self):
+        """The serial number of the board the handle is on, like hidapi."""
+        if self.serial_error is not None:
+            raise self.serial_error
+        return self.opened["serial_number"] if self.opened else ""
 
     def close(self):
         """There is no native handle; a test can plug in a board here."""
+        if self.opened is not None:
+            self.closed_paths.append(self.opened["path"])
+            self.opened = None
         if self.on_close is not None:
             on_close, self.on_close = self.on_close, None
             on_close()
@@ -81,12 +95,19 @@ def board(serial_number, path=None):
 def load(monkeypatch):
     """Import the driver with fake boards plugged in, and return its HID."""
 
-    def load_with(  # pylint: disable=too-many-locals
-        boards, serial_number=None, reset=False, during_reset=None, reset_phases=None
+    def load_with(  # pylint: disable=too-many-locals,too-many-arguments
+        boards,
+        serial_number=None,
+        reset=False,
+        during_reset=None,
+        reset_phases=None,
+        device=None,
+        slip_in=None,
     ):
         """reset_phases: what is listed after the reset closes the board, one
-        list per retry of the reopen; the last one stays."""
-        device = FakeHID()
+        list per retry of the reopen; the last one stays. slip_in: boards that
+        appear between the driver's checks and its first reopen."""
+        device = device or FakeHID()
         boards = list(boards)
         clock = {"now": 0.0, "phase": 0}
         if during_reset is not None:
@@ -99,6 +120,8 @@ def load(monkeypatch):
         if reset_phases is not None:
 
             def next_phase():
+                if clock["phase"] == 0 and slip_in:
+                    device.slip_in = list(slip_in)
                 boards[:] = reset_phases[min(clock["phase"], len(reset_phases) - 1)]
                 clock["phase"] += 1
 
@@ -296,3 +319,33 @@ def test_boards_without_serial_numbers_fail_with_hint(load):
     assert "set BLINKA_MCP2221_SERIAL_NUMBER" in message
     assert message.count("serial number (none)") == 2
     assert "serial number reporting" in message
+
+
+def test_numbered_board_that_slips_in_before_an_unnumbered_reopen_is_closed(load):
+    """Review of cd64089: B appears after the driver's checks but before its
+    open by VID and PID, so the open takes B. B has a serial number, so it
+    can't be A: the driver closes it and opens A on the next try."""
+    a, b = board("", b"/dev/a"), board(B)
+    device = load([a], reset=True, reset_phases=[[a]], slip_in=[b])
+    assert device.opened_paths == [a["path"], b["path"], a["path"]]
+    assert b["path"] in device.closed_paths
+    assert device.opened is a
+
+
+def test_unreadable_serial_number_after_an_unnumbered_reopen_is_accepted(load):
+    """If the serial number can't be read, the reopen is kept, as before."""
+    a = board("", b"/dev/a")
+    device = FakeHID()
+    device.serial_error = OSError("not supported")
+    device = load([a], reset=True, reset_phases=[[a]], device=device)
+    assert device.opened_paths == [a["path"], a["path"]]
+    assert device.opened is a
+
+
+def test_numbered_reopen_does_not_read_the_serial_number(load):
+    """A numbered board is reopened by its serial number already."""
+    a = board(A)
+    device = FakeHID()
+    device.serial_error = AssertionError("serial number read")
+    device = load([a], reset=True, reset_phases=[[a]], device=device)
+    assert device.opened_paths == [a["path"], a["path"]]
