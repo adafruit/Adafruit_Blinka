@@ -265,7 +265,14 @@ class MCP2221:
         self._pretty_report(b"\x61")
 
     def _reset(self):
-        self._hid_xfer(b"\x70\xAB\xCD\xEF", response=False)
+        try:
+            self._hid_xfer(b"\x70\xAB\xCD\xEF", response=False)
+        except OSError:
+            # The chip resets as soon as it receives this command, so the
+            # write can report failure: on Windows, hidapi returns -1. The
+            # reset has no reply that could be left behind, and the handle is
+            # closed and reopened below.
+            pass
         self._hid.close()
         time.sleep(MCP2221_RESET_DELAY)
         start = time.monotonic()
@@ -289,6 +296,7 @@ class MCP2221:
                 self._hid.close()
                 time.sleep(0.1)
                 continue
+            self._hid_in_sync = True  # a new handle to the reset chip
             return
         raise OSError("open failed")
 

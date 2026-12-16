@@ -51,6 +51,10 @@ class RecordingHID:
         """There is no native handle or physical device."""
         self.opened = False
 
+    def get_serial_number_string(self):
+        """The mock adapter has USB serial reporting disabled."""
+        return ""
+
     def write(self, report):
         """Record complete outgoing reports and return hidapi's byte count."""
         assert self.opened
@@ -325,3 +329,50 @@ def test_complete_status_error_leaves_transport_usable(backend):
         module.mcp2221._i2c_status()  # pylint: disable=protected-access
     assert module.mcp2221._hid_in_sync is True  # pylint: disable=protected-access
     assert module.mcp2221._i2c_status() == reply()  # pylint: disable=protected-access
+
+
+def reset_with(module, device):
+    """Run the startup reset with a clock, without waiting."""
+    module.time = SimpleNamespace(sleep=device.sleep, monotonic=lambda: 0)
+    module.mcp2221._reset()  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [65, -1, 0, OSError("device disconnected")],
+    ids=["complete", "windows-minus-one", "zero", "native-oserror"],
+)
+def test_reset_continues_when_the_reset_write_reports_failure(backend, outcome):
+    """The chip resets as soon as it receives the reset command, so the write
+    can report failure. On Windows hidapi returns -1. The handle is reopened
+    and the session is usable."""
+    module, device = backend
+    device.script(writes=[outcome], reads=[])
+    reset_with(module, device)
+    assert device.events[0] == ("write", b"\0" + RESET + bytes(60))
+    assert "read" not in [event[0] for event in device.events]
+    assert device.opened
+    assert module.mcp2221._hid_in_sync is True  # pylint: disable=protected-access
+    device.script()
+    assert (
+        module.mcp2221._hid_xfer(b"\x10")[0] == 0x10
+    )  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_reset_does_not_hide_other_errors(backend, error_type):
+    module, device = backend
+    error = error_type("not a transfer failure")
+    device.script(writes=[error], reads=[])
+    with pytest.raises(error_type) as caught:
+        reset_with(module, device)
+    assert caught.value is error
+
+
+def test_failed_write_of_other_commands_still_blocks_the_session(backend):
+    """Only the reset command may report a failed write."""
+    module, device = backend
+    device.script(writes=[-1], reads=[reply()])
+    with pytest.raises(OSError):
+        module.mcp2221._hid_xfer(b"\x10")  # pylint: disable=protected-access
+    assert_tainted_and_blocked(module.mcp2221, device)
