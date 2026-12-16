@@ -89,6 +89,14 @@ class RP2040_u2if:
     WS2812B_INIT = 0xA0
     WS2812B_DEINIT = 0xA1
     WS2812B_WRITE = 0xA2
+    WS2812B_TOO_MANY_PIXELS = 0x01  # error codes in a refused write's reply
+    WS2812B_BUSY = 0x02
+    # The firmware sends 24 bits per pixel at 800 kHz. The strip shows the data
+    # once the line has been low for at least 280 us (WS2812B datasheet).
+    NEOPIXEL_PIXEL_TIME = 24 / 800_000
+    NEOPIXEL_LATCH_TIME = 0.0003
+    # Seconds to keep retrying a write the firmware refuses as busy.
+    NEOPIXEL_BUSY_TIMEOUT = 0.1
 
     # PWM
     PWM_INIT_PIN = 0x30
@@ -111,7 +119,8 @@ class RP2040_u2if:
         self._serial = None
         self._serial_unavailable = False
         self._spi_baudrate = None  # sizes the streamed-write completion timeout
-        self._neopixel_initialized = False
+        self._neopixel_pin = None  # the pin the firmware drives NeoPixels on
+        self._neopixel_ready_at = 0.0  # when the strip has shown the last write
         self._uart_rx_buffer = None
 
         self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE = False
@@ -661,66 +670,94 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     # NEOPIXEL
     # ----------------------------------------------------------------
+    def _wait_for_neopixels(self):
+        """Wait until the strip has shown the last write.
+
+        The firmware reports a write complete when it starts sending to the
+        strip. It refuses another write until it has finished, and releasing
+        the pin would cut the transfer short.
+        """
+        delay = self._neopixel_ready_at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+    def _neopixel_set_pin(self, pin_id):
+        """Make the firmware drive NeoPixels on pin_id.
+
+        The firmware drives one NeoPixel pin at a time, so writing to another
+        pin moves it there.
+        """
+        if self._neopixel_pin == pin_id:
+            return
+        # deinit any current setup
+        self._hid_xfer(bytes([self.WS2812B_DEINIT]))
+        self._neopixel_pin = None
+        resp = self._hid_xfer(bytes([self.WS2812B_INIT, pin_id]), True)
+        if resp[1] != self.RESP_OK:
+            raise RuntimeError("Neopixel init error")
+        self._neopixel_pin = pin_id
+
+    def _neopixel_announce(self, nbytes):
+        """Tell the firmware how many bytes to expect over the serial port.
+
+        Retries for a short time while the firmware says the last write is
+        still in progress.
+        """
+        deadline = time.monotonic() + self.NEOPIXEL_BUSY_TIMEOUT
+        while True:
+            self._hid_xfer(
+                bytes([self.WS2812B_WRITE]) + nbytes.to_bytes(4, byteorder="little"),
+                False,
+            )
+            resp = self._hid_read_until(
+                self.WS2812B_WRITE, self.STREAM_ANNOUNCE_TIMEOUT
+            )
+            if resp[1] == self.RESP_OK:
+                return
+            if resp[2] == self.WS2812B_TOO_MANY_PIXELS:
+                raise RuntimeError(
+                    "Neopixel write error : too many pixel for the firmware."
+                )
+            if resp[2] != self.WS2812B_BUSY:
+                raise RuntimeError("Neopixel write error.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Neopixel write error : transfer already in progress."
+                )
+            time.sleep(0.001)
+
     def neopixel_write(self, gpio, buf):
-        """NeoPixel write."""
+        """NeoPixel write. buf holds 4 bytes per pixel, as the firmware takes them.
+
+        The serial write and the waits for the firmware's write replies are
+        bounded: a stalled or unplugged board raises TimeoutError instead of
+        blocking forever.
+        """
         # open serial (data is sent over this), on the same board as HID
         problem = self._open_serial()
         if problem is not None:
             raise RuntimeError(f"Could not find Pico com port ({problem}).")
 
-        # init
-        if not self._neopixel_initialized:
-            # deinit any current setup
-            # pylint: disable=protected-access
-            self._hid_xfer(bytes([self.WS2812B_DEINIT]))
-            resp = self._hid_xfer(
-                bytes(
-                    [
-                        self.WS2812B_INIT,
-                        gpio._pin.id,
-                    ]
-                ),
-                True,
-            )
-            if resp[1] != self.RESP_OK:
-                raise RuntimeError("Neopixel init error")
-            self._neopixel_initialized = True
+        self._wait_for_neopixels()
+        # pylint: disable=protected-access
+        self._neopixel_set_pin(gpio._pin.id)
 
+        data = bytes(buf)
+        nbytes = len(data)
+        strip_time = nbytes // 4 * self.NEOPIXEL_PIXEL_TIME
+        timeout = self.STREAM_TIMEOUT_MARGIN + 2 * strip_time
+
+        # command is done over HID, pixel data over serial
         self._serial.reset_output_buffer()
-
-        # write
-        # command is done over HID
-        remain_bytes = len(buf)
-        resp = self._hid_xfer(
-            bytes([self.WS2812B_WRITE]) + remain_bytes.to_bytes(4, byteorder="little"),
-            True,
-        )
-        if resp[1] != self.RESP_OK:
-            # pylint: disable=no-else-raise
-            if resp[2] == 0x01:
-                raise RuntimeError(
-                    "Neopixel write error : too many pixel for the firmware."
-                )
-            elif resp[2] == 0x02:
-                raise RuntimeError(
-                    "Neopixel write error : transfer already in progress."
-                )
-            else:
-                raise RuntimeError("Neopixel write error.")
-        # buffer is sent over serial, blocking, as before streamed SPI writes
-        self._set_write_timeout(None)
-        self._serial.write(buf)
-        # hack (see u2if)
-        if len(buf) % 64 == 0:
-            self._serial.write([0])
-        self._serial.flush()
-        # polling loop to wait for write complete?
-        time.sleep(0.1)
-        resp = self._hid.read(64)
-        while resp[0] != self.WS2812B_WRITE:
-            resp = self._hid.read(64)
+        self._neopixel_announce(nbytes)
+        self._serial_write(data, timeout)
+        resp = self._hid_read_until(self.WS2812B_WRITE, timeout)
         if resp[1] != self.RESP_OK:
             raise RuntimeError("Neopixel write (flush) error.")
+        # the firmware has started sending the pixels to the strip
+        self._neopixel_ready_at = (
+            time.monotonic() + strip_time + self.NEOPIXEL_LATCH_TIME
+        )
 
     # ----------------------------------------------------------------
     # PWM
