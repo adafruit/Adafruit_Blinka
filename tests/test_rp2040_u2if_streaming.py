@@ -10,6 +10,7 @@ import sys
 from collections import deque
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest import mock
 import warnings
 
 import pytest
@@ -758,6 +759,120 @@ def test_setting_up_another_pin_does_not_wait(u2if):
     u2if.driver.neopixel_write(pin_on(12), bytes(4000))
     u2if.driver.gpio_init_pin(13, 1, 0)
     assert u2if.clock.sleeps == []
+
+
+def bus(driver, name):
+    """The u2if spi or i2c module, calling this driver."""
+    package = ModuleType("_test_u2if_bus")
+    package.__path__ = []
+    bridge = ModuleType("_test_u2if_bus.rp2040_u2if")
+    bridge.rp2040_u2if = driver
+    spec = importlib.util.spec_from_file_location(
+        f"_test_u2if_bus.{name}", SOURCE.with_name(f"{name}.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    imports = {"_test_u2if_bus": package, "_test_u2if_bus.rp2040_u2if": bridge}
+    with mock.patch.dict(sys.modules, imports):
+        spec.loader.exec_module(module)
+    return module
+
+
+def pins(*gpios):
+    """Pin objects for these pin numbers."""
+    return [SimpleNamespace(id=gpio) for gpio in gpios]
+
+
+def bus_port(name, index, firmware_pins, chosen_by=None):
+    """A u2if bus port and the pins the u2if firmware gives it.
+
+    chosen_by: the pins passed to the class, SCK or (SCL, SDA). Taken from
+    firmware_pins unless Blinka's u2if driver does not know them (None).
+    """
+    if chosen_by is None:
+        spi = name.startswith("SPI")
+        chosen_by = firmware_pins[:1] if spi else firmware_pins[::-1]
+    return pytest.param(name, index, chosen_by, firmware_pins, id=f"{name}-{index}")
+
+
+# Every u2if SPI and I2C port Blinka offers, with the pins the u2if firmware
+# gives it in board_config.h: SPI (SCK, MOSI, MISO), I2C (SDA, SCL).
+BUS_PORTS = [
+    bus_port("SPI_Pico", 0, (18, 19, 16)),
+    bus_port("SPI_Pico", 1, (10, 11, 12)),
+    bus_port("SPI_Feather", 0, (18, 19, 20)),
+    bus_port("SPI_Feather_CAN", 1, (14, 15, 8)),
+    bus_port("SPI_Feather_EPD", 0, (22, 23)),  # no MISO
+    bus_port("SPI_Feather_EPD", 1, (14, 15, 8)),
+    bus_port("SPI_Feather_RFM", 1, (14, 15, 8)),
+    bus_port("SPI_QTPY", 0, (6, 3, 4)),
+    bus_port("SPI_ItsyBitsy", 0, (18, 19, 20)),
+    bus_port("SPI_KB2040", 0, (18, 19, 20)),
+    bus_port("SPI_MacroPad", 1, None, (26,)),  # bus pins unknown
+    bus_port("SPI_Radxa_X4", 0, None, (6,)),
+    bus_port("SPI_Radxa_X4", 1, None, (10,)),
+    bus_port("I2C_Pico", 0, (4, 5)),
+    bus_port("I2C_Pico", 1, (14, 15)),
+    bus_port("I2C_Feather", 1, (2, 3)),
+    bus_port("I2C_Feather_CAN", 1, (2, 3)),
+    bus_port("I2C_Feather_EPD", 1, (2, 3)),
+    bus_port("I2C_Feather_RFM", 1, (2, 3)),
+    bus_port("I2C_QTPY", 0, (24, 25)),
+    bus_port("I2C_QTPY", 1, (22, 23)),
+    bus_port("I2C_ItsyBitsy", 1, (2, 3)),
+    bus_port("I2C_QT2040_Trinkey", 0, (16, 17)),
+    bus_port("I2C_KB2040", 0, (12, 13)),
+    bus_port("I2C_MacroPad", 0, None, (21, 20)),
+    bus_port("I2C_Radxa_X4", 0, None, (29, 28)),
+    bus_port("I2C_Radxa_X4", 1, None, (19, 18)),
+]
+BUS_SETUP = {"SPI": (0x60, 0x70), "I2C": (0x80, 0x90)}  # per port
+BUS_ERROR = {
+    "SPI": "No SPI port on specified pin.",
+    "I2C": "I2C not found on specified pins.",
+}
+NO_BUS_PIN = 9  # no u2if SPI or I2C port in Blinka uses GP9
+
+
+def port_pins(name):
+    """The PORT_PINS this class should have: the ports BUS_PORTS lists for
+    it with known pins, and no others."""
+    rows = (port.values for port in BUS_PORTS)
+    return {index: pins for row, index, _, pins in rows if row == name and pins}
+
+
+@pytest.mark.parametrize("name, index, chosen_by, firmware_pins", BUS_PORTS)
+def test_bus_setup_picks_the_port_and_frees_the_neopixel_pin_only_if_it_uses_it(
+    u2if, name, index, chosen_by, firmware_pins
+):
+    kind = name[:3]
+    board_class = getattr(bus(u2if.driver, kind.lower()), name)
+    assert board_class.PORT_PINS == port_pins(name)  # no extra ports
+    # SPI: the next pin up is no SCK; I2C: SDA wrong, then SCL wrong
+    scl_or_sck, sda = chosen_by[0], chosen_by[-1]
+    wrong = [(scl_or_sck + 1,)] if kind == "SPI" else [(scl_or_sck,) * 2, (sda,) * 2]
+    for pin_ids in wrong:
+        with pytest.raises(ValueError) as error:
+            board_class(*pins(*pin_ids))
+        assert str(error.value) == BUS_ERROR[kind]
+
+    def check(neopixel, set_up, *args, **kwargs):
+        u2if.driver.neopixel_write(pin_on(neopixel), bytes(4000))
+        sent, slept = len(u2if.hid.reports), len(u2if.clock.sleeps)
+        result = set_up(*args, **kwargs)
+        assert [r[0] for r in u2if.hid.reports[sent:]] == [BUS_SETUP[kind][index]]
+        # Unknown pins count as taken: the bus waits for the strip and frees it
+        if firmware_pins is None or neopixel in firmware_pins:
+            assert u2if.clock.sleeps[slept:] == [pytest.approx(FRAME_1000)]
+            assert u2if.driver._neopixel_pin is None
+        else:
+            assert u2if.clock.sleeps[slept:] == []
+            assert u2if.driver._neopixel_pin == neopixel
+        return result
+
+    for neopixel in (*(firmware_pins or chosen_by), NO_BUS_PIN):
+        device = check(neopixel, board_class, *pins(*chosen_by))
+        if kind == "SPI":  # busio.SPI.configure() calls init() for each transaction
+            check(neopixel, device.init, baudrate=1_000_000)
 
 
 # Every wait is bounded, and a lost reply stops later commands

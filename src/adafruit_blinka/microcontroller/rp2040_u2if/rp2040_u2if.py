@@ -429,11 +429,12 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     # I2C
     # ----------------------------------------------------------------
-    def i2c_configure(self, baudrate, pullup=False):
-        """Configure I2C."""
+    def i2c_configure(self, baudrate, pullup=False, pins=None):
+        """Configure I2C. pins: the pins the firmware gives this port, if known."""
         if self._i2c_index is None:
             raise RuntimeError("I2C bus not initialized.")
 
+        self._release_neopixel_bus_pins(pins)
         resp = self._hid_xfer(
             bytes(
                 [
@@ -589,11 +590,12 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     # SPI
     # ----------------------------------------------------------------
-    def spi_configure(self, baudrate):
-        """Configure SPI."""
+    def spi_configure(self, baudrate, pins=None):
+        """Configure SPI. pins: the pins the firmware gives this port, if known."""
         if self._spi_index is None:
             raise RuntimeError("SPI bus not initialized.")
 
+        self._release_neopixel_bus_pins(pins)
         resp = self._hid_xfer(
             bytes(
                 [
@@ -765,6 +767,18 @@ class RP2040_u2if:
         if pin_id == self._neopixel_pin:
             self._wait_for_neopixels()
             self._neopixel_pin = None
+
+    def _release_neopixel_bus_pins(self, pins):
+        """Let the strip finish before a bus takes the NeoPixel pin.
+
+        The firmware sets each bus up on pins fixed for the board. pins lists
+        them. None means Blinka does not know them for this board, so any
+        NeoPixel pin counts as taken. A bus on other pins does not wait.
+        """
+        if self._neopixel_pin is None:
+            return
+        if pins is None or self._neopixel_pin in pins:
+            self._release_neopixel_pin(self._neopixel_pin)
 
     def _neopixel_announce(self, nbytes):
         """Tell the firmware how many bytes to expect over the serial port.
