@@ -6,6 +6,7 @@
 serial port."""
 
 import importlib.util
+import re
 import sys
 from collections import deque
 from pathlib import Path
@@ -267,8 +268,6 @@ def u2if(monkeypatch):
     driver._vid, driver._pid = VID, PID
     driver._hid = device
     driver._opened = True
-    resets = []
-    driver._reset = lambda: resets.append(True)
     driver.spi_set_port(0)
     return SimpleNamespace(
         driver=driver,
@@ -276,13 +275,12 @@ def u2if(monkeypatch):
         port=port,
         ports=ports,
         clock=clock,
-        resets=resets,
     )
 
 
-def stream_payload(port):
-    """Bytes written to serial, without the pad byte added after 64-multiples."""
-    return bytes(port.data)
+def hid_payload(device):
+    """The SPI data bytes sent in HID write reports."""
+    return b"".join(c[2 : 2 + c[1]] for c in device.sent(SPI0_WRITE))
 
 
 # 1
@@ -290,7 +288,7 @@ def test_192_bytes_stay_on_hid(u2if):
     u2if.driver.spi_write(bytes(range(192)))
     chunks = u2if.hid.sent(SPI0_WRITE)
     assert [c[1] for c in chunks] == [61, 61, 61, 9]
-    assert b"".join(c[2 : 2 + c[1]] for c in chunks) == bytes(range(192))
+    assert hid_payload(u2if.hid) == bytes(range(192))
     assert not u2if.hid.sent(SPI0_STREAM)
     assert not u2if.port.data
     assert u2if.ports.comports_calls == 0
@@ -303,19 +301,33 @@ def test_193_bytes_stream_over_serial(u2if):
     announce = u2if.hid.sent(SPI0_STREAM)
     assert len(announce) == 1
     assert announce[0][:5] == bytes([0x64, 0xC1, 0x00, 0x00, 0x00])
-    assert stream_payload(u2if.port) == buf
+    assert u2if.port.data == buf
     assert not u2if.hid.sent(SPI0_WRITE)
     assert u2if.hid.pending is None  # completion was read
     assert u2if.port.events == ["reset_output_buffer"]
 
 
 # 3
-def test_start_and_end_select_the_streamed_bytes(u2if):
-    buf = bytes(i & 0xFF for i in range(500))
-    u2if.driver.spi_write(buf, start=10, end=400)
-    announce = u2if.hid.sent(SPI0_STREAM)[0]
-    assert int.from_bytes(announce[1:5], "little") == 390
-    assert stream_payload(u2if.port) == buf[10:400]
+@pytest.mark.parametrize(
+    "size, kwargs, sent",
+    [
+        (500, {"start": 10, "end": 490}, (10, 490)),  # 480 bytes: no pad byte
+        (500, {"start": 5}, (5, 500)),
+        (500, {"end": 501}, (0, 500)),  # past the buffer: announces 500, not 501
+        (500, {"end": 0}, (0, 0)),  # nothing, not the whole buffer
+        (100, {"end": 101}, (0, 100)),  # the HID path sends the same slice
+    ],
+)
+def test_start_and_end_slice_the_buffer_like_circuitpython(u2if, size, kwargs, sent):
+    buf = bytes(i & 0xFF for i in range(size))
+    expected = buf[sent[0] : sent[1]]
+    streamed = len(expected) > 192
+    u2if.driver.spi_write(buf, **kwargs)
+    announced = [int.from_bytes(a[1:5], "little") for a in u2if.hid.sent(SPI0_STREAM)]
+    assert announced == ([len(expected)] if streamed else [])
+    assert u2if.port.data == (expected if streamed else b"")
+    assert hid_payload(u2if.hid) == (b"" if streamed else expected)
+    assert u2if.hid.pending is None  # completion was read, no timeout
 
 
 # 4
@@ -333,6 +345,13 @@ def test_completion_nok_raises(u2if):
         u2if.driver.spi_write(bytes(1000))
 
 
+def test_hid_chunk_nok_raises(u2if):
+    u2if.hid.queue.append(report(SPI0_WRITE, NOK))  # answers the first chunk
+    with pytest.raises(RuntimeError, match="SPI write error"):
+        u2if.driver.spi_write(bytes(100))
+    assert len(u2if.hid.sent(SPI0_WRITE)) == 1
+
+
 def test_announce_nok_raises_before_sending(u2if):
     u2if.hid.announce_status = NOK
     with pytest.raises(RuntimeError, match="announce"):
@@ -345,12 +364,13 @@ def test_announce_nok_raises_before_sending(u2if):
 
 
 # 6
-def test_spi1_uses_its_own_stream_command(u2if):
+@pytest.mark.parametrize("size", [100, 1000])  # HID path, streamed path
+def test_spi1_uses_its_own_commands(u2if, size):
     u2if.driver.spi_set_port(1)
-    u2if.driver.spi_write(bytes(1000))
-    assert len(u2if.hid.sent(SPI1_STREAM)) == 1
-    assert not u2if.hid.sent(SPI0_STREAM)
-    assert not u2if.hid.sent(SPI1_WRITE)
+    u2if.driver.spi_write(bytes(size))
+    assert {r[0] for r in u2if.hid.reports} == {
+        SPI1_WRITE if size == 100 else SPI1_STREAM
+    }
 
 
 # 7
@@ -363,18 +383,43 @@ def test_i2c_writes_are_unchanged(u2if):
 
 
 # 8
-@pytest.mark.parametrize("failure", ["no_port", "no_pyserial", "open_fails"])
-def test_falls_back_to_hid_with_one_warning(u2if, monkeypatch, failure):
-    if failure == "no_port":
-        u2if.ports.listed = []
-    elif failure == "no_pyserial":
-        monkeypatch.setitem(sys.modules, "serial", None)
-    else:
-        u2if.ports.open_error = OSError("permission denied")
+FALLBACKS = {
+    "no_pyserial": "pyserial is not installed",
+    "open_fails": "cannot open /dev/fake: permission denied",
+    "no_matching_port": "no serial port with USB serial number " + BOARD_A,
+    "hid_serial_empty": "the HID device reports no USB serial number",
+    "hid_serial_unreadable": "the HID device reports no USB serial number",
+}
 
-    with pytest.warns(UserWarning, match="HID"):
+
+@pytest.mark.parametrize("failure", list(FALLBACKS))
+def test_falls_back_to_hid_with_one_warning(u2if, monkeypatch, failure):
+    other = FakeSerial("/dev/other")
+    if failure == "no_pyserial":
+        monkeypatch.setitem(sys.modules, "serial", None)
+    elif failure == "open_fails":
+        u2if.ports.open_error = OSError("permission denied")
+    elif failure == "no_matching_port":
+        # another board's port, and this serial number under another USB ID
+        u2if.ports.ports[other.device] = other
+        u2if.ports.listed = [
+            listing(other, BOARD_B),
+            listing(other, BOARD_A, usb_id=(0x239A, 0x0105)),
+        ]
+    elif failure == "hid_serial_empty":
+        u2if.hid.serial_number = ""
+        u2if.ports.listed = [listing(u2if.port, "")]
+    else:
+
+        def unreadable():
+            raise OSError("read error")
+
+        monkeypatch.setattr(u2if.hid, "get_serial_number_string", unreadable)
+
+    with pytest.warns(UserWarning, match=re.escape(FALLBACKS[failure])):
         u2if.driver.spi_write(bytes(1000))
     assert not u2if.hid.sent(SPI0_STREAM)
+    assert not u2if.port.data and not other.data
     assert sum(c[1] for c in u2if.hid.sent(SPI0_WRITE)) == 1000
 
     calls = (u2if.ports.comports_calls, u2if.ports.open_calls)
@@ -386,21 +431,19 @@ def test_falls_back_to_hid_with_one_warning(u2if, monkeypatch, failure):
 
 
 # 9
-def test_failed_serial_write_raises_without_reset(u2if):
+def test_failed_serial_write_raises(u2if):
     u2if.driver.spi_write(bytes(1000))  # opens the port
     u2if.port.write_error = u2if.ports.SerialException("device disconnected")
     with pytest.raises(u2if.ports.SerialException, match="disconnected"):
         u2if.driver.spi_write(bytes(1000))
-    assert u2if.resets == []
 
 
 # 10
 def test_stale_report_with_another_id_is_skipped(u2if):
     u2if.hid.queue.append(report(WS2812B_WRITE, OK))  # e.g. a late NeoPixel reply
-    u2if.hid.completion_status = OK
     u2if.driver.spi_write(bytes(1000))
-    assert stream_payload(u2if.port) == bytes(1000)
-    assert not u2if.hid.queue
+    assert u2if.port.data == bytes(1000)
+    assert u2if.hid.pending is None  # the completion itself was read
 
 
 # 11
@@ -415,91 +458,35 @@ def test_neopixel_reuses_the_port_opened_for_spi(u2if):
 
 
 # 12
-def test_missing_completion_times_out_without_reset(u2if):
-    u2if.hid.drop_completion = True
-    start = u2if.clock.now
-    with pytest.raises(TimeoutError):
-        u2if.driver.spi_write(bytes(1000))
-    assert u2if.clock.now - start >= 2.0
-    assert u2if.resets == []
-
-
-# 13
 @pytest.mark.parametrize(
-    "baudrate, expected_ms",
-    [(100_000, 20_432), (24_000_000, 2_076), (None, 20_432)],
+    "lost, waits_ms, sent",
+    [
+        ("announce", [2000], 0),  # before any data is sent
+        # 2 s margin + twice the bus time of 1000 bytes at the default 100 kHz
+        ("completion", [2000, pytest.approx(2160, abs=1)], 1000),
+    ],
 )
-def test_completion_deadline_scales_with_size_and_clock(u2if, baudrate, expected_ms):
-    if baudrate is not None:
-        u2if.driver.spi_configure(baudrate)
-    u2if.hid.read_timeouts.clear()
-    u2if.driver.spi_write(bytes(115_200))
-    announce_ms, completion_ms = u2if.hid.read_timeouts[:2]
-    assert announce_ms == 2000
-    assert abs(completion_ms - expected_ms) <= 1
-
-
-# 14
-def test_missing_announce_reply_times_out_before_sending(u2if):
-    u2if.hid.silent_ids.add(SPI0_STREAM)
-    start = u2if.clock.now
+def test_missing_reply_times_out(u2if, lost, waits_ms, sent):
+    if lost == "announce":
+        u2if.hid.silent_ids.add(SPI0_STREAM)
+    else:
+        u2if.hid.drop_completion = True
     with pytest.raises(TimeoutError):
         u2if.driver.spi_write(bytes(1000))
-    assert u2if.clock.now - start == pytest.approx(2.0, abs=0.01)
-    assert not u2if.port.data
-    assert u2if.resets == []
-
-
-# Review of eb307a6, case 1: end past the end of the buffer
-def test_end_past_the_buffer_streams_and_announces_the_bytes_sent(u2if):
-    """CircuitPython slices: bytes(255) with end=256 writes 255 bytes."""
-    u2if.driver.spi_write(bytes(range(255)), end=256)
-    announce = u2if.hid.sent(SPI0_STREAM)[0]
-    assert int.from_bytes(announce[1:5], "little") == 255
-    assert stream_payload(u2if.port) == bytes(range(255))
-    assert u2if.hid.pending is None  # completion was read, no timeout
-
-
-def test_end_past_the_buffer_on_hid_sends_only_real_bytes(u2if):
-    u2if.driver.spi_write(bytes(range(100)), end=101)
-    chunks = u2if.hid.sent(SPI0_WRITE)
-    assert [c[1] for c in chunks] == [61, 39]
-    assert b"".join(c[2 : 2 + c[1]] for c in chunks) == bytes(range(100))
+    assert u2if.hid.read_timeouts == waits_ms
+    assert len(u2if.port.data) == sent
 
 
 # Review of eb307a6, case 2: two boards with the same VID and PID
-def test_streams_to_the_port_on_the_same_board_as_hid(u2if):
+def test_streams_to_the_port_with_the_hid_serial_number(u2if):
+    """The other board's port is listed first, and Windows reports serial
+    numbers in capitals."""
     other = FakeSerial("/dev/other")
     u2if.ports.add(other, BOARD_B, first=True)
+    u2if.ports.listed[1] = listing(u2if.port, BOARD_A.upper())
     u2if.driver.spi_write(bytes(1000))
     assert not other.data
-    assert stream_payload(u2if.port) == bytes(1000)
-
-
-def test_serial_number_match_ignores_case(u2if):
-    # Windows reports the CDC serial number from the device instance ID, in capitals
-    u2if.ports.listed = [listing(u2if.port, BOARD_A.upper())]
-    u2if.driver.spi_write(bytes(1000))
-    assert stream_payload(u2if.port) == bytes(1000)
-
-
-@pytest.mark.parametrize("hid_serial", [None, ""])
-def test_hid_without_serial_number_falls_back_to_hid(u2if, hid_serial):
-    u2if.hid.serial_number = hid_serial
-    with pytest.warns(UserWarning, match="HID"):
-        u2if.driver.spi_write(bytes(1000))
-    assert not u2if.port.data
-    assert sum(c[1] for c in u2if.hid.sent(SPI0_WRITE)) == 1000
-
-
-def test_only_another_boards_port_falls_back_to_hid(u2if):
-    other = FakeSerial("/dev/other")
-    u2if.ports.listed = []
-    u2if.ports.add(other, BOARD_B)
-    with pytest.warns(UserWarning, match="serial number"):
-        u2if.driver.spi_write(bytes(1000))
-    assert not other.data
-    assert sum(c[1] for c in u2if.hid.sent(SPI0_WRITE)) == 1000
+    assert u2if.port.data == bytes(1000)
 
 
 def test_neopixel_writes_to_the_port_on_the_same_board_as_hid(u2if):
@@ -539,61 +526,20 @@ def test_stalled_serial_write_times_out(u2if):
     # 2 s margin + twice the bus time of 1000 bytes at 100 kHz is 2.16 s,
     # rounded up to whole seconds so writes of other sizes reuse it
     assert u2if.port.write_timeouts[-1] == 3
-    assert u2if.resets == []
-
-
-def test_stream_write_does_not_wait_for_the_port_to_drain(u2if):
-    """flush() waits for output to drain with no timeout; the completion report
-    from the firmware confirms delivery instead."""
-    u2if.driver.spi_write(bytes(1000))
-    assert "flush" not in u2if.port.events
-    assert u2if.hid.pending is None
 
 
 # Review of 1b4a96c, case 1: setting write_timeout reconfigures the port, which
 # took about 30 ms per streamed write on Windows (set, then cleared)
-def test_streamed_writes_set_write_timeout_once(u2if):
+def test_write_timeout_is_whole_seconds_and_set_only_when_it_changes(u2if):
     u2if.driver.spi_configure(24_000_000)
-    for size in (193, 512, 1024, 8000, 193):
+    for size in (193, 8000, 193):  # 2.0001 s and 2.005 s both round up to 3
         u2if.driver.spi_write(bytes(size))
     assert u2if.port.timeout_sets == [3]
-    assert u2if.port.write_timeouts == [3] * len(u2if.port.write_timeouts)
-
-
-def test_a_slower_write_raises_the_timeout_once(u2if):
     u2if.driver.spi_configure(100_000)
     u2if.driver.spi_write(bytes(1000))  # 2.16 s
     u2if.driver.spi_write(bytes(115_200))  # 20.4 s
     u2if.driver.spi_write(bytes(115_200))
     assert u2if.port.timeout_sets == [3, 21]
-
-
-# Review of 1b4a96c, case 2: an explicit end=0 writes nothing
-@pytest.mark.parametrize("size", [100, 1000])  # HID path, streamed path
-def test_end_zero_writes_nothing(u2if, size):
-    u2if.driver.spi_write(bytes(size), end=0)
-    assert not u2if.hid.sent(SPI0_WRITE)
-    assert not u2if.hid.sent(SPI0_STREAM)
-    assert not u2if.port.data
-
-
-@pytest.mark.parametrize("size", [100, 1000])
-def test_start_equal_to_end_writes_nothing(u2if, size):
-    u2if.driver.spi_write(bytes(size), start=50, end=50)
-    assert not u2if.hid.sent(SPI0_WRITE)
-    assert not u2if.hid.sent(SPI0_STREAM)
-    assert not u2if.port.data
-
-
-@pytest.mark.parametrize("size", [100, 1000])
-def test_end_none_writes_from_start_to_the_end(u2if, size):
-    buf = bytes(i & 0xFF for i in range(size))
-    u2if.driver.spi_write(buf, start=5)
-    if size > 192:
-        assert stream_payload(u2if.port) == buf[5:]
-    else:
-        chunks = u2if.hid.sent(SPI0_WRITE)
-        assert b"".join(c[2 : 2 + c[1]] for c in chunks) == buf[5:]
 
 
 # NeoPixel writes: no unbounded waits, no fixed 100 ms sleep

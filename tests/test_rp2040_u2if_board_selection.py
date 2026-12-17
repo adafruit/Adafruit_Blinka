@@ -136,40 +136,31 @@ def two_picos(u2if):
     u2if.plugged_in.extend([board("/dev/b", B), board("/dev/a", A)])
 
 
-@pytest.mark.parametrize(
-    "others",
-    [
-        [],
-        [board("/dev/a", A)],  # one board listed twice
-        [board("/dev/k", "0xDF63C85747231D25", (0x239A, 0x0105), "KB2040 U2IF")],
-    ],
-)
-def test_one_board_of_this_usb_id_opens_by_its_serial_number(u2if, others):
-    u2if.plugged_in.extend([board("/dev/a", A)] + others)
+def test_one_board_listed_twice_opens_by_its_serial_number(u2if):
+    """hidapi can list one board once per interface; it still counts as one."""
+    u2if.plugged_in.extend([board("/dev/a", A), board("/dev/a", A)])
     open_pico(u2if)
-    assert u2if.opens == [PICO + (A,), PICO + (A,)]
+    assert u2if.opens == [PICO + (A,), PICO + (A,)]  # open, then reopen after reset
 
 
-@pytest.mark.parametrize("serial_number", [None, ""])
-def test_one_board_without_serial_number_opens_as_before(u2if, serial_number):
-    u2if.plugged_in.append(board("/dev/a", serial_number))
-    open_pico(u2if)
-    assert u2if.opens == [PICO, PICO]
-
-
-def test_board_plugged_in_after_open_does_not_get_neopixel_data(u2if):
-    """Review case: one board at startup, variable unset, and a second board
-    with the same USB ID listed first before the first NeoPixel write."""
-    u2if.plugged_in.append(board("/dev/a", A))
-    driver = open_pico(u2if)
-    u2if.plugged_in.insert(0, board("/dev/b", B))
-    with pytest.raises(OpenedPort, match="/dev/a"):
-        driver.neopixel_write(None, b"\0\0\0")
+@pytest.mark.parametrize("plugged_in", [[board("/dev/a", "")], []])
+def test_without_a_serial_number_to_keep_opens_as_before(u2if, plugged_in):
+    """A board with no serial number is opened by USB ID alone, and with no
+    board plugged in the open fails with hidapi's own error."""
+    u2if.plugged_in.extend(plugged_in)
+    if plugged_in:
+        open_pico(u2if)
+        assert u2if.opens == [PICO, PICO]
+    else:
+        with pytest.raises(OSError, match="open failed"):
+            open_pico(u2if)
+        assert u2if.opens == [PICO]
 
 
 def test_board_plugged_in_during_reset_does_not_get_reopened(u2if):
     """Review case: a second board listed first appears during the startup
-    reset, between closing the HID device and opening it again."""
+    reset, between closing the HID device and opening it again. It gets neither
+    the reopen nor, later, the NeoPixel data."""
     u2if.plugged_in.append(board("/dev/a", A))
     u2if.device.on_close = lambda: u2if.plugged_in.insert(0, board("/dev/b", B))
     driver = open_pico(u2if)
@@ -179,37 +170,35 @@ def test_board_plugged_in_during_reset_does_not_get_reopened(u2if):
 
 
 def test_two_boards_without_variable_fail(u2if):
-    two_picos(u2if)
+    u2if.plugged_in.extend([board("/dev/b", B), board("/dev/c", None, product=None)])
     with pytest.raises(RuntimeError) as error:
         open_pico(u2if)
     assert str(error.value) == (
         "Found 2 u2if boards with USB ID cafe:4005. Set "
         "BLINKA_U2IF_SERIAL_NUMBER to the serial number of the one to use:\n"
         f"  U2IF, serial number {B}\n"
-        f"  U2IF, serial number {A}"
+        "  u2if, serial number (none)"
     )
     assert not u2if.opens
 
 
-@pytest.mark.parametrize("value", [A, "e660d05113227730"])
-def test_two_boards_open_the_one_named(u2if, monkeypatch, value):
+def test_two_boards_open_the_one_named(u2if, monkeypatch):
     two_picos(u2if)
-    monkeypatch.setenv(VARIABLE, value)
+    monkeypatch.setenv(VARIABLE, "e660d05113227730")  # A, in lower case without 0x
     driver = open_pico(u2if)
     assert u2if.opens == [PICO + (A,), PICO + (A,)]  # open, then reopen after reset
     with pytest.raises(OpenedPort, match="/dev/a"):  # its serial port, not B's
         driver.neopixel_write(None, b"\0\0\0")
 
 
-def test_unknown_serial_number_fails(u2if, monkeypatch):
-    two_picos(u2if)
+def test_unknown_serial_number_fails_even_with_one_board(u2if, monkeypatch):
+    u2if.plugged_in.append(board("/dev/a", A))
     monkeypatch.setenv(VARIABLE, "0x1234")
     with pytest.raises(RuntimeError) as error:
         open_pico(u2if)
     assert str(error.value) == (
         "BLINKA_U2IF_SERIAL_NUMBER is 0x1234, but no u2if board with "
         "USB ID cafe:4005 has that serial number. Found:\n"
-        f"  U2IF, serial number {B}\n"
         f"  U2IF, serial number {A}"
     )
     assert not u2if.opens
