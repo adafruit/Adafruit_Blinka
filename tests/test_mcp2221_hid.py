@@ -307,11 +307,16 @@ def test_scan_propagates_transport_failure_without_probing_more_addresses(
 
 def test_scan_retains_complete_nack_compatibility(backend):
     module, device = backend
-    successful = [reply(0x10), reply(0x90), reply(0x10), reply(0x10)]
+    nack = reply(0x10, state=module.RESP_I2C_WRADDRL_NACK)
+    nack[20] = module.MASK_ADDR_NACK
     device.script(
-        reads=successful
-        + [reply(0x10), reply(0x90, result=1, state=module.RESP_ADDR_NACK)]
-        + successful
+        # 8: status check, write, completion
+        reads=[reply(0x10), reply(0x90), reply(0x10)]
+        # 9: write without a check (8 finished), then the address NACK
+        + [reply(0x90), nack]
+        # 10: the NACK left the engine busy, so check, cancel, write, completion
+        + [reply(0x10, state=module.RESP_I2C_WRADDRL_NACK), reply(0x10)]
+        + [reply(0x90), reply(0x10)]
     )
     assert module.mcp2221.i2c_scan(start=8, end=10) == [8, 10]
     assert module.mcp2221._hid_in_sync is True  # pylint: disable=protected-access
