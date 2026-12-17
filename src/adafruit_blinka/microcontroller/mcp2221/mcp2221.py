@@ -472,13 +472,27 @@ class MCP2221:
         # whew success!
         self._i2c_ready = True
 
+    def _i2c_read_prepare(self, cmd):
+        """Check the I2C engine can take this read, and cancel if not."""
+        state = self._i2c_state()
+        if cmd == 0x93:
+            # A repeated-start read continues the write before it, which the
+            # engine holds in state 0x45. In any other state that write is
+            # gone. A read now would run without it, so free the bus and let
+            # the caller redo the whole transfer.
+            if state == RESP_I2C_WRITINGNOSTOP:
+                return
+            if state != 0x00:
+                self._i2c_cancel()
+            raise OSError("I2C write before the read was lost")
+        # The chip refuses a plain read (0x91) unless the engine is idle.
+        if state != 0x00:
+            self._i2c_cancel()
+
     def _i2c_read(self, cmd, address, buffer, start=0, end=None):
-        # Only a repeated-start read (0x93) can follow a write with no stop.
-        # The chip refuses a plain read (0x91) in that state.
-        ready_states = (RESP_I2C_WRITINGNOSTOP, 0) if cmd == 0x93 else (0,)
         checked = not self._i2c_ready
         if checked:
-            self._i2c_prepare(ready_states)
+            self._i2c_read_prepare(cmd)
         self._i2c_ready = False
 
         end = end if end else len(buffer)
@@ -491,11 +505,14 @@ class MCP2221:
         resp = self._hid_xfer(command)
         if resp[1] != 0x00 and not checked:
             # the engine wasn't ready, so the chip didn't start the read
-            self._i2c_prepare(ready_states)
+            self._i2c_read_prepare(cmd)
             resp = self._hid_xfer(command)
 
         # check for success
         if resp[1] != 0x00:
+            if cmd == 0x93:
+                # don't leave the write before it holding the bus
+                self._i2c_cancel()
             raise OSError("Unrecoverable I2C read failure")
 
         # and now the read part
