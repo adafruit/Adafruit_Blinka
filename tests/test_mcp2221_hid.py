@@ -354,7 +354,9 @@ def test_reset_continues_when_the_reset_write_reports_failure(backend, outcome):
     and the session is usable."""
     module, device = backend
     device.script(writes=[outcome], reads=[])
+    module.mcp2221._i2c_ready = True
     reset_with(module, device)
+    assert module.mcp2221._i2c_ready is False  # the next transfer checks first
     assert device.events[0] == ("write", b"\0" + RESET + bytes(60))
     assert "read" not in [event[0] for event in device.events]
     assert device.opened
