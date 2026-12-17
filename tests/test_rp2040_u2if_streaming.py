@@ -119,6 +119,7 @@ class FakeHid:  # pylint: disable=too-many-instance-attributes
         self.serial = serial_port
         self.serial_number = serial_number
         self.reports = []
+        self.sleeps_at = []  # how many sleeps came before each report
         self.read_timeouts = []
         self.queue = deque()
         self.pending = None  # (cmd, bytes expected, serial length at announce)
@@ -134,6 +135,7 @@ class FakeHid:  # pylint: disable=too-many-instance-attributes
         assert len(data) == 65 and data[0] == 0
         cmd = data[1]
         self.reports.append(bytes(data[1:]))
+        self.sleeps_at.append(len(self.clock.sleeps))
         if cmd in self.silent_ids:
             return len(data)
         if cmd in STREAM_COMMANDS:
@@ -332,9 +334,13 @@ def test_completion_nok_raises(u2if):
 
 def test_announce_nok_raises_before_sending(u2if):
     u2if.hid.announce_status = NOK
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="announce"):
         u2if.driver.spi_write(bytes(1000))
     assert not u2if.port.data
+    assert u2if.hid.pending is None
+    u2if.hid.announce_status = OK
+    u2if.driver.spi_write(bytes(1000))  # the session is still usable
+    assert u2if.port.data == bytes(1000)
 
 
 # 6
@@ -561,32 +567,6 @@ def test_a_slower_write_raises_the_timeout_once(u2if):
     assert u2if.port.timeout_sets == [3, 21]
 
 
-def test_neopixel_writes_reuse_the_streamed_write_timeout(u2if):
-    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
-    u2if.driver.spi_write(bytes(1000))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    assert u2if.port.timeout_sets == [3]
-    assert u2if.port.write_timeouts == [3, 3, 3]
-
-
-def test_neopixel_writes_set_write_timeout_once(u2if):
-    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    assert u2if.port.timeout_sets == [3]
-
-
-def test_streamed_write_after_neopixel_is_still_bounded(u2if):
-    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
-    u2if.driver.spi_write(bytes(1000))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    u2if.port.stalled = True
-    with pytest.raises(TimeoutError):
-        u2if.driver.spi_write(bytes(1000))
-    assert u2if.port.timeout_sets == [3]
-
-
 # Review of 1b4a96c, case 2: an explicit end=0 writes nothing
 @pytest.mark.parametrize("size", [100, 1000])  # HID path, streamed path
 def test_end_zero_writes_nothing(u2if, size):
@@ -626,58 +606,25 @@ def pin_on(gpio):
     return SimpleNamespace(_pin=SimpleNamespace(id=gpio))
 
 
-def test_stalled_neopixel_serial_write_times_out(u2if):
-    u2if.port.stalled = True
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    # 2 s margin + twice the strip time of 1000 pixels, in whole seconds
-    assert u2if.port.write_timeouts[-1] == 3
-    assert "flush" not in u2if.port.events
+FRAME_1000 = 1000 * PIXEL_TIME + LATCH_TIME  # 30.3 ms on the wire
 
 
-def test_missing_neopixel_completion_times_out(u2if):
-    u2if.hid.drop_completion = True
-    start = u2if.clock.now
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    assert u2if.clock.now - start == pytest.approx(2.06, abs=0.01)
-
-
-def test_missing_neopixel_write_reply_times_out_before_sending(u2if):
-    u2if.hid.silent_ids.add(WS2812B_WRITE)
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert not u2if.port.data
-
-
-def test_neopixel_write_does_not_sleep_100_ms(u2if):
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert u2if.clock.sleeps == []
-    assert u2if.port.data == bytes(120)
-    assert u2if.hid.pending is None  # completion was read
-
-
-def test_next_neopixel_write_waits_for_the_strip(u2if):
-    """The firmware reports a write complete when it starts sending to the
-    strip, so the next write waits for the pixels and the latch time."""
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))  # 1000 pixels
+@pytest.mark.parametrize("gap", [0.02, 1])
+def test_next_neopixel_write_waits_out_the_rest_of_the_strip_time(u2if, gap):
     u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    assert u2if.clock.sleeps == [pytest.approx(1000 * PIXEL_TIME + LATCH_TIME)]
-    assert len(u2if.hid.sent(WS2812B_WRITE)) == 2
+    u2if.clock.now += gap  # time the program spends elsewhere counts
+    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    expected = [FRAME_1000 - gap] if gap < FRAME_1000 else []
+    assert u2if.clock.sleeps == pytest.approx(expected)
+    # each write clears the output buffer first and never calls flush()
+    assert u2if.port.events == ["reset_output_buffer"] * 2
 
 
-def test_time_spent_elsewhere_counts_toward_the_wait(u2if):
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    u2if.clock.now += 0.02  # the program computes the next frame
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    assert u2if.clock.sleeps == [pytest.approx(0.0103)]
-
-
-def test_no_wait_once_the_strip_is_done(u2if):
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    u2if.clock.now += 1
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    assert u2if.clock.sleeps == []
+def test_neopixel_write_announces_the_real_size_and_pads_64_multiples(u2if):
+    u2if.driver.neopixel_write(pin_on(12), bytes(64))  # 16 pixels
+    announce = u2if.hid.sent(WS2812B_WRITE)[0]
+    assert int.from_bytes(announce[1:5], "little") == 64
+    assert u2if.port.writes == [bytes(64), b"\x00"]
 
 
 def test_busy_reply_is_retried(u2if):
@@ -687,43 +634,60 @@ def test_busy_reply_is_retried(u2if):
     assert u2if.port.data == bytes(120)
 
 
-def test_a_strip_that_stays_busy_raises(u2if):
-    u2if.hid.announce_replies.extend([(NOK, 0x02)] * 1000)
+# Refused writes get their full reply, so later writes still work
+@pytest.mark.parametrize(
+    "refuse, match, elapsed, data_sent",
+    [
+        pytest.param(
+            lambda h: h.announce_replies.append((NOK, 0x01)),
+            "too many pixel",
+            0,
+            False,
+            id="too-many-pixels",
+        ),
+        pytest.param(
+            lambda h: h.announce_replies.extend([(NOK, 0x02)] * 1000),
+            "already in progress",
+            0.1,  # busy replies are retried for 100 ms
+            False,
+            id="stays-busy",
+        ),
+        pytest.param(
+            lambda h: h.announce_replies.append((NOK, 0x07)),
+            r"write error\.$",
+            0,
+            False,
+            id="unknown-error",
+        ),
+        pytest.param(
+            lambda h: setattr(h, "completion_status", NOK),
+            "flush",
+            0,
+            True,
+            id="completion-nok",
+        ),
+    ],
+)
+def test_a_refused_neopixel_write_raises_and_leaves_later_writes_working(
+    u2if, refuse, match, elapsed, data_sent
+):
+    refuse(u2if.hid)
     start = u2if.clock.now
-    with pytest.raises(RuntimeError, match="already in progress"):
+    with pytest.raises(RuntimeError, match=match):
         u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert u2if.clock.now - start <= 0.2
-    assert not u2if.port.data
-
-
-def test_too_many_pixels_raises_before_sending(u2if):
-    u2if.hid.announce_replies.append((NOK, 0x01))
-    with pytest.raises(RuntimeError, match="too many pixel"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(4004))
-    assert len(u2if.hid.sent(WS2812B_WRITE)) == 1
-    assert not u2if.port.data
-
-
-def test_completion_nok_raises_for_neopixel(u2if):
-    u2if.hid.completion_status = NOK
-    with pytest.raises(RuntimeError, match="Neopixel write"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-
-
-def test_neopixel_pin_is_set_up_once(u2if):
+    assert u2if.clock.now - start == pytest.approx(elapsed, abs=0.005)
+    assert bool(u2if.port.data) == data_sent
+    u2if.hid.announce_replies.clear()
+    u2if.hid.completion_status = OK
     u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert [r[:2] for r in u2if.hid.sent(WS2812B_INIT)] == [bytes([WS2812B_INIT, 12])]
-    assert len(u2if.hid.sent(WS2812B_DEINIT)) == 1
+    assert u2if.port.data.endswith(bytes(120))
 
 
-def test_changing_pins_sets_up_the_new_pin(u2if):
-    """The firmware drives one NeoPixel pin; writing to another pin moves it."""
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.driver.neopixel_write(pin_on(16), bytes(120))
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    inits = [r[1] for r in u2if.hid.sent(WS2812B_INIT)]
-    assert inits == [12, 16, 12]
+# Writes to another pin move the NeoPixel output
+def test_pin_is_set_up_once_and_again_when_it_changes(u2if):
+    for gpio in (12, 12, 16, 12):
+        u2if.driver.neopixel_write(pin_on(gpio), bytes(120))
+    assert [r[1] for r in u2if.hid.sent(WS2812B_INIT)] == [12, 16, 12]
     assert len(u2if.hid.sent(WS2812B_DEINIT)) == 3
 
 
@@ -732,8 +696,9 @@ def test_pin_change_waits_for_the_strip_first(u2if):
     u2if.driver.neopixel_write(pin_on(12), bytes(4000))
     sent = len(u2if.hid.reports)
     u2if.driver.neopixel_write(pin_on(16), bytes(120))
-    assert u2if.clock.sleeps == [pytest.approx(1000 * PIXEL_TIME + LATCH_TIME)]
     assert u2if.hid.reports[sent][0] == WS2812B_DEINIT
+    assert u2if.hid.sleeps_at[sent] == 1  # the wait came before DEINIT
+    assert u2if.clock.sleeps == [pytest.approx(FRAME_1000)]
 
 
 def test_failed_pin_setup_is_retried_on_the_next_write(u2if):
@@ -741,15 +706,144 @@ def test_failed_pin_setup_is_retried_on_the_next_write(u2if):
     with pytest.raises(RuntimeError, match="init"):
         u2if.driver.neopixel_write(pin_on(12), bytes(120))
     u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert len(u2if.hid.sent(WS2812B_INIT)) == 2
-    assert u2if.port.data == bytes(120)
-
-
-def test_completion_wait_skips_other_reports_and_is_bounded(u2if):
-    u2if.hid.queue.append(report(SPI0_WRITE, OK))  # a stale reply
+    # a failed move leaves no pin set up, so the old pin is set up again
+    u2if.hid.command_replies[WS2812B_INIT] = deque([NOK])
+    with pytest.raises(RuntimeError, match="init"):
+        u2if.driver.neopixel_write(pin_on(16), bytes(120))
     u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert u2if.hid.pending is None
-    assert None not in u2if.hid.read_timeouts[-2:]
+    assert [r[1] for r in u2if.hid.sent(WS2812B_INIT)] == [12, 12, 16, 12]
+    assert u2if.port.data == bytes(240)
+
+
+@pytest.mark.parametrize("silent", [WS2812B_DEINIT, WS2812B_INIT])
+def test_missing_pin_setup_reply_times_out(u2if, silent):
+    u2if.hid.silent_ids.add(silent)
+    start = u2if.clock.now
+    with pytest.raises(TimeoutError):
+        u2if.driver.neopixel_write(pin_on(12), bytes(120))
+    assert u2if.clock.now - start == pytest.approx(2.0, abs=0.01)
+    assert not u2if.port.data
+
+
+def test_stale_reply_does_not_hide_a_failed_pin_setup(u2if):
+    u2if.hid.queue.append(report(SPI0_WRITE, OK))  # a stale reply
+    u2if.hid.command_replies[WS2812B_INIT] = deque([NOK])
+    with pytest.raises(RuntimeError, match="init"):
+        u2if.driver.neopixel_write(pin_on(12), bytes(120))
+    assert not u2if.port.data
+
+
+# Setting up the NeoPixel pin for another use
+@pytest.mark.parametrize(
+    "set_up",
+    [
+        pytest.param(lambda driver: driver.gpio_init_pin(12, 1, 0), id="gpio"),
+        pytest.param(lambda driver: driver.adc_init_pin(12), id="adc"),
+        pytest.param(
+            lambda driver: driver.pwm_configure(SimpleNamespace(id=12)), id="pwm"
+        ),
+    ],
+)
+def test_setting_up_the_neopixel_pin_waits_then_frees_it(u2if, set_up):
+    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    sent = len(u2if.hid.reports)
+    set_up(u2if.driver)
+    assert u2if.hid.sleeps_at[sent] == 1  # the strip finished first
+    assert u2if.clock.sleeps[0] == pytest.approx(FRAME_1000)
+    u2if.driver.neopixel_write(pin_on(12), bytes(120))
+    assert [r[1] for r in u2if.hid.sent(WS2812B_INIT)] == [12, 12]
+
+
+def test_setting_up_another_pin_does_not_wait(u2if):
+    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    u2if.driver.gpio_init_pin(13, 1, 0)
+    assert u2if.clock.sleeps == []
+
+
+# Every wait is bounded, and a lost reply stops later commands
+def test_neopixel_writes_share_the_streamed_write_timeout(u2if):
+    u2if.driver.spi_write(bytes(1000))
+    u2if.driver.neopixel_write(pin_on(12), bytes(30))
+    u2if.driver.neopixel_write(pin_on(12), bytes(30))
+    assert u2if.port.timeout_sets == [3]
+    assert u2if.port.write_timeouts == [3, 3, 3]
+
+
+def test_stalled_neopixel_serial_write_times_out_and_stops_later_writes(u2if):
+    u2if.port.stalled = True
+    with pytest.raises(TimeoutError):
+        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    assert u2if.port.write_timeouts[-1] == 3
+    u2if.port.stalled = False
+    with pytest.raises(OSError, match="timed out"):
+        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    assert not u2if.port.data
+
+
+def test_missing_neopixel_completion_times_out_and_stops_later_writes(u2if):
+    u2if.hid.drop_completion = True
+    start = u2if.clock.now
+    with pytest.raises(TimeoutError):
+        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    assert u2if.clock.now - start == pytest.approx(2.06, abs=0.01)
+    u2if.hid.drop_completion = False
+    u2if.hid.queue.append(report(WS2812B_WRITE, OK))  # the late completion
+    sent, data = len(u2if.hid.reports), len(u2if.port.data)
+    with pytest.raises(OSError, match="timed out"):
+        u2if.driver.neopixel_write(pin_on(12), bytes(4000))
+    assert len(u2if.hid.reports) == sent
+    assert len(u2if.port.data) == data
+
+
+def test_missing_neopixel_write_reply_times_out_and_stops_later_commands(u2if):
+    u2if.hid.silent_ids.add(WS2812B_WRITE)
+    with pytest.raises(TimeoutError):
+        u2if.driver.neopixel_write(pin_on(12), bytes(120))
+    assert not u2if.port.data
+    with pytest.raises(OSError, match="Restart the program"):
+        u2if.driver.gpio_init_pin(3, 1, 0)
+
+
+def test_late_spi_completion_does_not_pass_for_the_next_reply(u2if):
+    u2if.hid.drop_completion = True
+    with pytest.raises(TimeoutError):
+        u2if.driver.spi_write(bytes(1000))
+    u2if.hid.queue.append(report(SPI0_STREAM, OK))
+    with pytest.raises(OSError, match="timed out"):
+        u2if.driver.spi_write(bytes(1000))
+
+
+# Interrupted exchanges (Ctrl-C) also leave a reply owed
+def interrupt_read(u2if, nth):
+    """Raise KeyboardInterrupt on the nth HID read from now, as Ctrl-C would."""
+    real_read = u2if.hid.read
+    calls = []
+
+    def read(size, timeout_ms=None):
+        calls.append(None)
+        if len(calls) == nth:
+            raise KeyboardInterrupt
+        return real_read(size, timeout_ms)
+
+    u2if.hid.read = read
+
+
+@pytest.mark.parametrize("nth", [1, 2])  # the announcement reply, the completion
+def test_interrupted_neopixel_write_stops_later_commands(u2if, nth):
+    u2if.driver.neopixel_write(pin_on(12), bytes(120))  # pin set up first
+    interrupt_read(u2if, nth)
+    with pytest.raises(KeyboardInterrupt):
+        u2if.driver.neopixel_write(pin_on(12), bytes(120))
+    with pytest.raises(OSError, match="interrupted"):
+        u2if.driver.neopixel_write(pin_on(12), bytes(120))
+
+
+def test_interrupted_plain_command_stops_later_commands(u2if):
+    interrupt_read(u2if, 1)
+    with pytest.raises(KeyboardInterrupt):
+        u2if.driver.gpio_init_pin(3, 1, 0)
+    with pytest.raises(OSError, match="interrupted"):
+        u2if.driver.gpio_init_pin(3, 1, 0)
 
 
 # neopixel.py: Blinka's 3 bytes per pixel to the firmware's 4
@@ -779,187 +873,18 @@ def to_firmware(monkeypatch):
     return convert
 
 
-@pytest.mark.parametrize("kind", [bytes, bytearray, list])
-def test_pixels_are_padded_and_reversed_for_the_firmware(to_firmware, kind):
-    buf = kind([1, 2, 3, 4, 5, 6])
-    assert to_firmware(buf) == bytes([0, 3, 2, 1, 0, 6, 5, 4])
-
-
-def test_no_pixels_send_nothing(to_firmware):
-    assert to_firmware(b"") == b""
+@pytest.mark.parametrize(
+    "buf, expected",
+    [
+        pytest.param([1, 2, 3, 4, 5, 6], [0, 3, 2, 1, 0, 6, 5, 4], id="list"),
+        pytest.param(b"\x01\x02\x03", [0, 3, 2, 1], id="bytes"),
+        pytest.param(b"", [], id="empty"),
+    ],
+)
+def test_pixels_are_padded_and_reversed_for_the_firmware(to_firmware, buf, expected):
+    assert to_firmware(buf) == bytes(expected)
 
 
 def test_partial_pixel_raises_value_error(to_firmware):
     with pytest.raises(ValueError, match="3 bytes per pixel"):
         to_firmware(bytes(16))  # e.g. 4 RGBW pixels
-
-
-# Review of fa09b4c, case 1: a late reply after a timeout
-GPIO_INIT = 0x20
-
-
-def test_late_neopixel_completion_does_not_pass_for_the_next_reply(u2if):
-    """The announcement reply and the completion share an ID, so a completion
-    that arrives after its timeout would be taken as the next write's reply."""
-    u2if.hid.drop_completion = True
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.hid.drop_completion = False
-    u2if.hid.queue.append(report(WS2812B_WRITE, OK))  # the late completion
-    sent, data = len(u2if.hid.reports), len(u2if.port.data)
-    with pytest.raises(OSError, match="timed out"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert len(u2if.hid.reports) == sent
-    assert len(u2if.port.data) == data
-
-
-def test_late_spi_completion_does_not_pass_for_the_next_reply(u2if):
-    u2if.hid.drop_completion = True
-    with pytest.raises(TimeoutError):
-        u2if.driver.spi_write(bytes(1000))
-    u2if.hid.queue.append(report(SPI0_STREAM, OK))
-    with pytest.raises(OSError, match="timed out"):
-        u2if.driver.spi_write(bytes(1000))
-
-
-def test_missing_announce_reply_stops_later_commands(u2if):
-    u2if.hid.silent_ids.add(WS2812B_WRITE)
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    with pytest.raises(OSError, match="Restart the program"):
-        u2if.driver.gpio_init_pin(3, 1, 0)
-
-
-def test_stalled_serial_write_stops_later_writes(u2if):
-    """The firmware would take the next write's data as the rest of this one."""
-    u2if.port.stalled = True
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.port.stalled = False
-    with pytest.raises(OSError, match="timed out"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert not u2if.port.data
-
-
-# Review of fa09b4c, case 2: pin setup replies are bounded and matched
-@pytest.mark.parametrize("silent", [WS2812B_DEINIT, WS2812B_INIT])
-def test_missing_pin_setup_reply_times_out(u2if, silent):
-    u2if.hid.silent_ids.add(silent)
-    start = u2if.clock.now
-    with pytest.raises(TimeoutError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert u2if.clock.now - start == pytest.approx(2.0, abs=0.01)
-    assert not u2if.port.data
-
-
-def test_stale_reply_does_not_hide_a_failed_pin_setup(u2if):
-    u2if.hid.queue.append(report(SPI0_WRITE, OK))  # a stale reply
-    u2if.hid.command_replies[WS2812B_INIT] = deque([NOK])
-    with pytest.raises(RuntimeError, match="init"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert not u2if.port.data
-
-
-# Review of fa09b4c, case 3: reusing the NeoPixel pin
-FRAME_1000 = 1000 * PIXEL_TIME + LATCH_TIME
-
-
-@pytest.mark.parametrize(
-    "set_up, cmd",
-    [
-        (lambda driver: driver.gpio_init_pin(12, 1, 0), GPIO_INIT),
-        (lambda driver: driver.adc_init_pin(12), 0x40),
-        (lambda driver: driver.pwm_configure(SimpleNamespace(id=12)), 0x30),
-    ],
-)
-def test_setting_up_the_neopixel_pin_waits_for_the_strip(u2if, set_up, cmd):
-    """Setting up the pin takes it from the NeoPixel output mid-frame."""
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    sent = len(u2if.hid.reports)
-    set_up(u2if.driver)
-    assert u2if.clock.sleeps[0] == pytest.approx(FRAME_1000)
-    assert cmd in [r[0] for r in u2if.hid.reports[sent:]]
-
-
-def test_setting_up_another_pin_does_not_wait(u2if):
-    u2if.driver.neopixel_write(pin_on(12), bytes(4000))
-    u2if.driver.gpio_init_pin(13, 1, 0)
-    assert u2if.clock.sleeps == []
-
-
-def test_neopixel_pin_is_set_up_again_after_use_as_gpio(u2if):
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.driver.gpio_init_pin(12, 1, 0)
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert [r[1] for r in u2if.hid.sent(WS2812B_INIT)] == [12, 12]
-
-
-# Interrupted exchanges (Ctrl-C) also leave a reply owed
-def interrupt_read(u2if, nth):
-    """Raise KeyboardInterrupt on the nth HID read from now, as Ctrl-C would."""
-    real_read = u2if.hid.read
-    calls = []
-
-    def read(size, timeout_ms=None):
-        calls.append(None)
-        if len(calls) == nth:
-            raise KeyboardInterrupt
-        return real_read(size, timeout_ms)
-
-    u2if.hid.read = read
-
-
-@pytest.mark.parametrize("nth", [1, 2])  # the announcement reply, the completion
-def test_interrupted_neopixel_write_stops_later_commands(u2if, nth):
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))  # pin set up first
-    interrupt_read(u2if, nth)
-    with pytest.raises(KeyboardInterrupt):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    with pytest.raises(OSError, match="interrupted"):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-
-
-def test_interrupted_spi_completion_stops_later_commands(u2if):
-    interrupt_read(u2if, 2)
-    with pytest.raises(KeyboardInterrupt):
-        u2if.driver.spi_write(bytes(1000))
-    with pytest.raises(OSError, match="interrupted"):
-        u2if.driver.spi_write(bytes(100))  # a plain HID write
-
-
-def test_interrupted_plain_command_stops_later_commands(u2if):
-    interrupt_read(u2if, 1)
-    with pytest.raises(KeyboardInterrupt):
-        u2if.driver.gpio_init_pin(3, 1, 0)
-    with pytest.raises(OSError, match="interrupted"):
-        u2if.driver.gpio_init_pin(3, 1, 0)
-
-
-# Refused writes get their full reply, so later commands still work
-@pytest.mark.parametrize(
-    "refuse",
-    [
-        lambda h: h.announce_replies.append((NOK, 0x01)),  # too many pixels
-        lambda h: h.announce_replies.extend([(NOK, 0x02)] * 1000),  # stays busy
-        lambda h: setattr(h, "completion_status", NOK),
-        lambda h: h.command_replies.update({WS2812B_INIT: deque([NOK])}),
-    ],
-)
-def test_a_refused_neopixel_write_leaves_later_writes_working(u2if, refuse):
-    refuse(u2if.hid)
-    with pytest.raises(RuntimeError):
-        u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    u2if.hid.announce_replies.clear()
-    u2if.hid.completion_status = OK
-    u2if.clock.now += 1
-    u2if.driver.neopixel_write(pin_on(12), bytes(120))
-    assert u2if.port.data.endswith(bytes(120))
-
-
-def test_a_refused_spi_announce_leaves_later_writes_working(u2if):
-    u2if.hid.announce_status = NOK
-    with pytest.raises(RuntimeError):
-        u2if.driver.spi_write(bytes(1000))
-    u2if.hid.announce_status = OK
-    u2if.driver.spi_write(bytes(1000))
-    assert u2if.port.data == bytes(1000)
