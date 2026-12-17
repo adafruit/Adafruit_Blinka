@@ -16,6 +16,11 @@ SERIAL_NUMBER_VARIABLE = "BLINKA_U2IF_SERIAL_NUMBER"
 # Use to set delay between reset and device reopen. if negative, don't reset at all
 RP2040_U2IF_RESET_DELAY = float(os.environ.get("RP2040_U2IF_RESET_DELAY", 1))
 
+_HID_RECOVERY = (
+    "Restart the program, which resets the board. If RP2040_U2IF_RESET_DELAY "
+    "is negative, unplug the board and plug it back in instead."
+)
+
 
 def _same_serial_number(first, second):
     """Compare USB serial numbers, ignoring case and a leading 0x.
@@ -47,6 +52,8 @@ class RP2040_u2if:
     STREAM_THRESHOLD = 3 * 64
     # Seconds to wait for the immediate reply to a stream announcement.
     STREAM_ANNOUNCE_TIMEOUT = 2.0
+    # Seconds to wait for the reply to a NeoPixel pin setup command.
+    SETUP_REPLY_TIMEOUT = 2.0
     # Seconds added to twice the expected bus time when waiting for completion.
     STREAM_TIMEOUT_MARGIN = 2.0
 
@@ -122,19 +129,60 @@ class RP2040_u2if:
         self._neopixel_pin = None  # the pin the firmware drives NeoPixels on
         self._neopixel_ready_at = 0.0  # when the strip has shown the last write
         self._uart_rx_buffer = None
+        # False while a reply is owed: after a timeout or an interruption it
+        # could still arrive and be taken as the reply to a later command.
+        self._hid_in_sync = True
 
         self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE = False
 
-    def _hid_xfer(self, report, response=True):
-        """Perform HID Transfer"""
+    def _hid_send(self, report, reply_owed):
+        """Write one command report.
+
+        With reply_owed, the session counts as out of sync until the reply is
+        read. A command that times out or is interrupted leaves it so, and
+        every later command raises, because the late reply would be taken as
+        the reply to a later command.
+        """
+        if not self._hid_in_sync:
+            raise OSError(
+                "u2if: an earlier command timed out or was interrupted, so the "
+                "board's replies can no longer be matched to commands. " + _HID_RECOVERY
+            )
+        if reply_owed:
+            self._hid_in_sync = False
         # first byte is report ID, which =0
         # remaing bytes = 64 byte report data
         # https://github.com/libusb/hidapi/blob/083223e77952e1ef57e6b77796536a3359c1b2a3/hidapi/hidapi.h#L185
         self._hid.write(b"\0" + report + b"\0" * (64 - len(report)))
+
+    def _hid_xfer(self, report, response=True):
+        """Perform HID Transfer"""
+        self._hid_send(report, response)
         if response:
             # return is 64 byte response report
-            return self._hid.read(64)
+            resp = self._hid.read(64)
+            self._hid_in_sync = True
+            return resp
         return None
+
+    def _hid_request(self, report, timeout, completion_follows=False):
+        """Send a command and return its reply, matched by ID, within timeout
+        seconds.
+
+        A streamed write's announcement reply and its completion report share
+        one ID. With completion_follows, an accepted announcement leaves the
+        session out of sync until _hid_completion() reads the completion.
+        """
+        self._hid_send(report, True)
+        resp = self._hid_read_until(report[0], timeout)
+        self._hid_in_sync = not (completion_follows and resp[1] == self.RESP_OK)
+        return resp
+
+    def _hid_completion(self, report_id, timeout):
+        """Read a streamed write's completion report within timeout seconds."""
+        resp = self._hid_read_until(report_id, timeout)
+        self._hid_in_sync = True
+        return resp
 
     def _hid_read_until(self, report_id, timeout=None):
         """Read HID reports until one with report_id arrives, skipping others.
@@ -199,6 +247,9 @@ class RP2040_u2if:
                 # can be left pending, so add a byte. The firmware discards it.
                 port.write(b"\x00")
         except serial.SerialTimeoutException as err:
+            # The session stays out of sync: the firmware is left waiting for
+            # the rest of the data, and would take the next write's data as
+            # part of this one.
             raise TimeoutError(
                 f"u2if: serial port took over {timeout} s to accept the data"
             ) from err
@@ -214,12 +265,15 @@ class RP2040_u2if:
         if self._stream_port() is None:
             return None
         self._serial.reset_output_buffer()
-        self._hid_xfer(bytes([cmd_id]) + header, False)
-        resp = self._hid_read_until(cmd_id, self.STREAM_ANNOUNCE_TIMEOUT)
+        resp = self._hid_request(
+            bytes([cmd_id]) + header,
+            self.STREAM_ANNOUNCE_TIMEOUT,
+            completion_follows=True,
+        )
         if resp[1] != self.RESP_OK:
             raise RuntimeError("u2if stream announce error")
         self._serial_write(payload, timeout)
-        return self._hid_read_until(cmd_id, timeout)[1] == self.RESP_OK
+        return self._hid_completion(cmd_id, timeout)[1] == self.RESP_OK
 
     def _reset(self):
         self._hid_xfer(bytes([self.SYS_RESET]), False)
@@ -307,6 +361,7 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     def gpio_init_pin(self, pin_id, direction, pull):
         """Configure GPIO Pin."""
+        self._release_neopixel_pin(pin_id)
         self._hid_xfer(
             bytes(
                 [
@@ -348,6 +403,7 @@ class RP2040_u2if:
     # ----------------------------------------------------------------
     def adc_init_pin(self, pin_id):
         """Configure ADC Pin."""
+        self._release_neopixel_pin(pin_id)
         self._hid_xfer(
             bytes(
                 [
@@ -690,12 +746,25 @@ class RP2040_u2if:
         if self._neopixel_pin == pin_id:
             return
         # deinit any current setup
-        self._hid_xfer(bytes([self.WS2812B_DEINIT]))
         self._neopixel_pin = None
-        resp = self._hid_xfer(bytes([self.WS2812B_INIT, pin_id]), True)
+        self._hid_request(bytes([self.WS2812B_DEINIT]), self.SETUP_REPLY_TIMEOUT)
+        resp = self._hid_request(
+            bytes([self.WS2812B_INIT, pin_id]), self.SETUP_REPLY_TIMEOUT
+        )
         if resp[1] != self.RESP_OK:
             raise RuntimeError("Neopixel init error")
         self._neopixel_pin = pin_id
+
+    def _release_neopixel_pin(self, pin_id):
+        """Let the strip finish before pin_id is set up as something else.
+
+        Setting up the pin takes it away from the firmware's NeoPixel output,
+        which would cut short a frame still being sent. The next NeoPixel
+        write sets the pin up again.
+        """
+        if pin_id == self._neopixel_pin:
+            self._wait_for_neopixels()
+            self._neopixel_pin = None
 
     def _neopixel_announce(self, nbytes):
         """Tell the firmware how many bytes to expect over the serial port.
@@ -705,12 +774,10 @@ class RP2040_u2if:
         """
         deadline = time.monotonic() + self.NEOPIXEL_BUSY_TIMEOUT
         while True:
-            self._hid_xfer(
+            resp = self._hid_request(
                 bytes([self.WS2812B_WRITE]) + nbytes.to_bytes(4, byteorder="little"),
-                False,
-            )
-            resp = self._hid_read_until(
-                self.WS2812B_WRITE, self.STREAM_ANNOUNCE_TIMEOUT
+                self.STREAM_ANNOUNCE_TIMEOUT,
+                completion_follows=True,
             )
             if resp[1] == self.RESP_OK:
                 return
@@ -751,7 +818,7 @@ class RP2040_u2if:
         self._serial.reset_output_buffer()
         self._neopixel_announce(nbytes)
         self._serial_write(data, timeout)
-        resp = self._hid_read_until(self.WS2812B_WRITE, timeout)
+        resp = self._hid_completion(self.WS2812B_WRITE, timeout)
         if resp[1] != self.RESP_OK:
             raise RuntimeError("Neopixel write (flush) error.")
         # the firmware has started sending the pixels to the strip
@@ -765,6 +832,7 @@ class RP2040_u2if:
     # pylint: disable=unused-argument
     def pwm_configure(self, pin, frequency=500, duty_cycle=0, variable_frequency=False):
         """Configure PWM."""
+        self._release_neopixel_pin(pin.id)
         self.pwm_deinit(pin)
         resp = self._hid_xfer(bytes([self.PWM_INIT_PIN, pin.id]), True)
         if resp[1] != self.RESP_OK:
