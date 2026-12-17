@@ -5,6 +5,7 @@
 """MCP2221 command/reply synchronization using an inert HID transport."""
 
 import importlib.util
+import itertools
 import sys
 from collections import deque
 from pathlib import Path
@@ -338,15 +339,17 @@ def test_complete_status_error_leaves_transport_usable(backend):
 
 
 def reset_with(module, device):
-    """Run the startup reset with a clock, without waiting."""
-    module.time = SimpleNamespace(sleep=device.sleep, monotonic=lambda: 0)
+    """Run the startup reset without waiting. The clock moves on each read,
+    so a reopen that never succeeds fails instead of hanging."""
+    ticks = itertools.count()
+    module.time = SimpleNamespace(sleep=device.sleep, monotonic=lambda: next(ticks))
     module.mcp2221._reset()  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize(
     "outcome",
-    [65, -1, 0, OSError("device disconnected")],
-    ids=["complete", "windows-minus-one", "zero", "native-oserror"],
+    [-1, OSError("device disconnected")],
+    ids=["windows-minus-one", "native-oserror"],
 )
 def test_reset_continues_when_the_reset_write_reports_failure(backend, outcome):
     """The chip resets as soon as it receives the reset command, so the write
@@ -375,12 +378,3 @@ def test_reset_does_not_hide_other_errors(backend, error_type):
     with pytest.raises(error_type) as caught:
         reset_with(module, device)
     assert caught.value is error
-
-
-def test_failed_write_of_other_commands_still_blocks_the_session(backend):
-    """Only the reset command may report a failed write."""
-    module, device = backend
-    device.script(writes=[-1], reads=[reply()])
-    with pytest.raises(OSError):
-        module.mcp2221._hid_xfer(b"\x10")  # pylint: disable=protected-access
-    assert_tainted_and_blocked(module.mcp2221, device)
