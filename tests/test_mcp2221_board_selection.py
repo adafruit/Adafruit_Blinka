@@ -36,6 +36,7 @@ class FakeHID:  # pylint: disable=too-many-instance-attributes
         self.opened = None  # the board the open handle is on
         self.slip_in = []  # listed first for the next open only, after any check
         self.serial_error = None  # raised by get_serial_number_string()
+        self.reset_write_result = 65
 
     def open(self, *args):
         """Record the arguments the driver opened the board with.
@@ -71,8 +72,10 @@ class FakeHID:  # pylint: disable=too-many-instance-attributes
             on_close()
 
     def write(self, report):
-        """Record the command and report a complete write."""
+        """Record the command and return the configured result for reset."""
         self.last_command = report[1]
+        if self.last_command == 0x70:
+            return self.reset_write_result
         return len(report)
 
     def read(self, length):
@@ -241,12 +244,16 @@ def test_board_plugged_in_during_reset_of_one_without_serial_number_fails(load):
     assert "reports no serial number" in message
 
 
-def test_numbered_board_appearing_during_initial_open_reopens_by_serial(load):
+@pytest.mark.parametrize("reset_write_result", [65, -1], ids=["complete", "windows"])
+def test_numbered_board_appearing_during_initial_open_reopens_by_serial(
+    load, reset_write_result
+):
     """A board arriving after an empty scan is identified from the open handle."""
     serial_number = f" {A} "
     adapter = board(serial_number)
     device = FakeHID()
     device.slip_in = [adapter]
+    device.reset_write_result = reset_write_result
 
     load([], reset=True, reset_phases=[[board(B), adapter]], device=device)
 
