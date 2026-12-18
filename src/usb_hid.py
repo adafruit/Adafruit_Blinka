@@ -17,6 +17,8 @@ import os
 import atexit
 import sys
 
+from adafruit_blinka._usb_gadget import GADGET_ROOT, UDC_ROOT
+
 for module in ["dwc2", "libcomposite"]:
     if Path("/proc/modules").read_text(encoding="utf-8").find(module) == -1:
         raise Exception(  # pylint: disable=broad-exception-raised
@@ -24,7 +26,7 @@ for module in ["dwc2", "libcomposite"]:
         )
 this = sys.modules[__name__]
 
-this.gadget_root = "/sys/kernel/config/usb_gadget/adafruit-blinka"
+this.gadget_root = GADGET_ROOT
 this.boot_device = 0
 this.devices = []
 
@@ -727,5 +729,5 @@ def enable(requested_devices: Sequence[Device], boot_device: int = 0) -> None:
     # e.g.::
     #
     # $ echo s3c-hsotg > UDC  """
-    udc = next(Path("/sys/class/udc/").glob("*"))
+    udc = next(Path(UDC_ROOT).glob("*"))
     Path("%s/UDC" % this.gadget_root).write_text("%s" % udc.name, encoding="utf-8")

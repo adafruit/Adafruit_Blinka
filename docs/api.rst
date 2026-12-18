@@ -51,3 +51,6 @@
 
 .. automodule:: rainbowio
   :members:
+
+.. automodule:: supervisor
+  :members:

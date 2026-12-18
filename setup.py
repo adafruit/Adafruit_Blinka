@@ -51,6 +51,7 @@ setup(
         "pulseio",
         "pwmio",
         "rainbowio",
+        "supervisor",
         "usb_hid",
     ],
     package_data={
