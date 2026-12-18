@@ -814,6 +814,14 @@ class RP2040_u2if:
         bounded: a stalled or unplugged board raises TimeoutError instead of
         blocking forever.
         """
+        data = bytes(buf)
+        nbytes = len(data)
+        if nbytes < 4:
+            # Less than one pixel. The firmware would accept the write, start a
+            # transfer that never finishes, and then refuse every later write
+            # on this pin as busy.
+            return
+
         # open serial (data is sent over this), on the same board as HID
         problem = self._open_serial()
         if problem is not None:
@@ -823,8 +831,6 @@ class RP2040_u2if:
         # pylint: disable=protected-access
         self._neopixel_set_pin(gpio._pin.id)
 
-        data = bytes(buf)
-        nbytes = len(data)
         strip_time = nbytes // 4 * self.NEOPIXEL_PIXEL_TIME
         timeout = self.STREAM_TIMEOUT_MARGIN + 2 * strip_time
 

@@ -131,6 +131,7 @@ class FakeHid:  # pylint: disable=too-many-instance-attributes
         self.completion_status = OK
         self.silent_ids = set()  # commands that never get their immediate reply
         self.drop_completion = False
+        self.completion_delay = 0.0  # seconds from the last byte to the report
 
     def write(self, data):
         """Record the 64-byte report (after hidapi's leading report-ID byte)."""
@@ -164,6 +165,7 @@ class FakeHid:  # pylint: disable=too-many-instance-attributes
             cmd, count, mark = self.pending
             if len(self.serial.data) - mark >= count:
                 self.pending = None
+                self.clock.now += self.completion_delay
                 return report(cmd, self.completion_status)
         assert timeout_ms is not None, "driver would block forever"
         self.clock.now += timeout_ms / 1000
@@ -489,15 +491,6 @@ def test_streams_to_the_port_with_the_hid_serial_number(u2if):
     assert u2if.port.data == bytes(1000)
 
 
-def test_neopixel_writes_to_the_port_on_the_same_board_as_hid(u2if):
-    other = FakeSerial("/dev/other")
-    u2if.ports.add(other, BOARD_B, first=True)
-    pin = SimpleNamespace(_pin=SimpleNamespace(id=12))
-    u2if.driver.neopixel_write(pin, bytes(30))
-    assert not other.data
-    assert u2if.port.data == bytes(30)
-
-
 def test_neopixel_without_a_matching_port_raises(u2if):
     u2if.ports.listed = []
     u2if.ports.add(FakeSerial("/dev/other"), BOARD_B)
@@ -558,6 +551,7 @@ FRAME_1000 = 1000 * PIXEL_TIME + LATCH_TIME  # 30.3 ms on the wire
 
 @pytest.mark.parametrize("gap", [0.02, 1])
 def test_next_neopixel_write_waits_out_the_rest_of_the_strip_time(u2if, gap):
+    u2if.hid.completion_delay = 0.005  # the strip starts when the report is sent
     u2if.driver.neopixel_write(pin_on(12), bytes(4000))
     u2if.clock.now += gap  # time the program spends elsewhere counts
     u2if.driver.neopixel_write(pin_on(12), bytes(4000))
@@ -572,6 +566,15 @@ def test_neopixel_write_announces_the_real_size_and_pads_64_multiples(u2if):
     announce = u2if.hid.sent(WS2812B_WRITE)[0]
     assert int.from_bytes(announce[1:5], "little") == 64
     assert u2if.port.writes == [bytes(64), b"\x00"]
+
+
+@pytest.mark.parametrize("nbytes", [0, 3])
+def test_write_of_less_than_one_pixel_sends_nothing(u2if, nbytes):
+    # The firmware would start a transfer that never finishes and refuse every
+    # later write on the pin as busy.
+    u2if.driver.neopixel_write(pin_on(12), bytes(nbytes))
+    assert u2if.hid.reports == []
+    assert u2if.port.events == [] and u2if.port.writes == []
 
 
 def test_busy_reply_is_retried(u2if):
@@ -801,13 +804,16 @@ def test_bus_setup_picks_the_port_and_frees_the_neopixel_pin_only_if_it_uses_it(
             board_class(*pins(*pin_ids))
         assert str(error.value) == BUS_ERROR[kind]
 
-    def check(neopixel, set_up, *args, **kwargs):
+    def check(neopixel, set_up, *args, hz=100_000, **kwargs):
         u2if.driver.neopixel_write(pin_on(neopixel), bytes(4000))
         sent, slept = len(u2if.hid.reports), len(u2if.clock.sleeps)
         result = set_up(*args, **kwargs)
-        assert [r[0] for r in u2if.hid.reports[sent:]] == [BUS_SETUP[kind][index]]
+        assert [r[:6] for r in u2if.hid.reports[sent:]] == [
+            bytes([BUS_SETUP[kind][index], 0]) + hz.to_bytes(4, "little")
+        ]
         # Unknown pins count as taken: the bus waits for the strip and frees it
         if firmware_pins is None or neopixel in firmware_pins:
+            assert u2if.hid.sleeps_at[sent] == slept + 1  # before the bus takes it
             assert u2if.clock.sleeps[slept:] == [pytest.approx(FRAME_1000)]
             assert u2if.driver._neopixel_pin is None
         else:
@@ -818,7 +824,7 @@ def test_bus_setup_picks_the_port_and_frees_the_neopixel_pin_only_if_it_uses_it(
     for neopixel in (*(firmware_pins or chosen_by), NO_BUS_PIN):
         device = check(neopixel, board_class, *pins(*chosen_by))
         if kind == "SPI":  # busio.SPI.configure() calls init() for each transaction
-            check(neopixel, device.init, baudrate=1_000_000)
+            check(neopixel, device.init, baudrate=2_000_000, hz=2_000_000)
 
 
 # Every wait is bounded, and a lost reply stops later commands

@@ -166,7 +166,7 @@ def test_board_plugged_in_during_reset_does_not_get_reopened(u2if):
     driver = open_pico(u2if)
     assert u2if.device.get_serial_number_string() == A
     with pytest.raises(OpenedPort, match="/dev/a"):
-        driver.neopixel_write(None, b"\0\0\0")
+        driver.neopixel_write(None, bytes(4))  # one pixel
 
 
 def test_two_boards_without_variable_fail(u2if):
@@ -188,7 +188,7 @@ def test_two_boards_open_the_one_named(u2if, monkeypatch):
     driver = open_pico(u2if)
     assert u2if.opens == [PICO + (A,), PICO + (A,)]  # open, then reopen after reset
     with pytest.raises(OpenedPort, match="/dev/a"):  # its serial port, not B's
-        driver.neopixel_write(None, b"\0\0\0")
+        driver.neopixel_write(None, bytes(4))  # one pixel
 
 
 def test_unknown_serial_number_fails_even_with_one_board(u2if, monkeypatch):
