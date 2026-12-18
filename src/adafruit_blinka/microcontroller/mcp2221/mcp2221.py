@@ -61,6 +61,8 @@ class MCP2221:
         self._serial_number = self._choose_board()
         self._open_hid()
         self._hid_in_sync = True
+        # whether the I2C engine is known to be ready for the next transfer
+        self._i2c_ready = False
         # make sure the device gets closed before exit
         atexit.register(self.close)
         if MCP2221_RESET_DELAY >= 0:
@@ -302,6 +304,7 @@ class MCP2221:
                 time.sleep(0.1)
                 continue
             self._hid_in_sync = True  # a new handle to the reset chip
+            self._i2c_ready = False
             return
         raise OSError("open failed")
 
@@ -376,14 +379,26 @@ class MCP2221:
             # bus release will need "a few hundred microseconds"
             time.sleep(0.001)
 
-    # pylint: disable=too-many-arguments,too-many-branches
-    def _i2c_write(self, cmd, address, buffer, start=0, end=None):
-        if self._i2c_state() != 0x00:
+    def _i2c_prepare(self, ready_states):
+        """Cancel whatever the I2C engine is doing unless it's in a ready state."""
+        if self._i2c_state() not in ready_states:
             self._i2c_cancel()
+
+    # pylint: disable=too-many-arguments,too-many-branches,too-many-statements
+    def _i2c_write(self, cmd, address, buffer, start=0, end=None):
+        # After a transfer this driver saw finish, the engine is ready and the
+        # status check before the write is skipped. Anything that changed the
+        # engine since makes the chip refuse the first chunk as busy, which is
+        # handled below.
+        checked = not self._i2c_ready
+        if checked:
+            self._i2c_prepare((0x00,))
+        self._i2c_ready = False
 
         end = end if end else len(buffer)
         length = end - start
         retries = 0
+        sent = False
 
         while (end - start) > 0 or not buffer:
             chunk = min(end - start, MCP2221_MAX_I2C_DATA_LEN)
@@ -394,6 +409,13 @@ class MCP2221:
             )
             # check for success
             if resp[1] != 0x00:
+                if not sent and not checked:
+                    # The engine wasn't idle, so the chip didn't start the
+                    # command. resp[2] is the state it was left in (such as an
+                    # earlier NACK), not a result of this write.
+                    checked = True
+                    self._i2c_prepare((0x00,))
+                    continue
                 if resp[2] in (
                     RESP_I2C_START_TOUT,
                     RESP_I2C_WRADDRL_TOUT,
@@ -408,19 +430,30 @@ class MCP2221:
                 time.sleep(0.001)
                 continue  # try again
             # yay chunk sent!
-            while self._i2c_state() == RESP_I2C_PARTIALDATA:
-                time.sleep(0.001)
+            sent = True
             if not buffer:
                 break
             start += chunk
             retries = 0
+            if end - start > 0:
+                # wait for this chunk to go out before sending the next; the
+                # loop below waits for the last one
+                while self._i2c_state() == RESP_I2C_PARTIALDATA:
+                    time.sleep(0.001)
 
-        # check status in another loop
+        # check status in another loop; this also waits for the last chunk,
+        # within the same retry limit, rather than indefinitely
         for _ in range(MCP2221_RETRY_MAX):
             status = self._i2c_status()
+            usb_cmd_status = status[8]
+            if usb_cmd_status == RESP_I2C_PARTIALDATA:
+                # Still sending. A cancel leaves an earlier NACK flag set, and the
+                # chip clears it when it starts this transfer, so it shouldn't be
+                # set here; don't treat it as this transfer's NACK while sending.
+                time.sleep(0.001)
+                continue
             if status[20] & MASK_ADDR_NACK:
                 raise OSError("I2C slave address was NACK'd")
-            usb_cmd_status = status[8]
             if usb_cmd_status == 0:
                 break
             if usb_cmd_status == RESP_I2C_WRITINGNOSTOP and cmd == 0x94:
@@ -437,21 +470,49 @@ class MCP2221:
         else:
             raise OSError("I2C write error: max retries reached.")
         # whew success!
+        self._i2c_ready = True
+
+    def _i2c_read_prepare(self, cmd):
+        """Check the I2C engine can take this read, and cancel if not."""
+        state = self._i2c_state()
+        if cmd == 0x93:
+            # A repeated-start read continues the write before it, which the
+            # engine holds in state 0x45. In any other state that write is
+            # gone. A read now would run without it, so free the bus and let
+            # the caller redo the whole transfer.
+            if state == RESP_I2C_WRITINGNOSTOP:
+                return
+            if state != 0x00:
+                self._i2c_cancel()
+            raise OSError("I2C write before the read was lost")
+        # The chip refuses a plain read (0x91) unless the engine is idle.
+        if state != 0x00:
+            self._i2c_cancel()
 
     def _i2c_read(self, cmd, address, buffer, start=0, end=None):
-        if self._i2c_state() not in (RESP_I2C_WRITINGNOSTOP, 0):
-            self._i2c_cancel()
+        checked = not self._i2c_ready
+        if checked:
+            self._i2c_read_prepare(cmd)
+        self._i2c_ready = False
 
         end = end if end else len(buffer)
         length = end - start
+        command = bytes(
+            [cmd, length & 0xFF, (length >> 8) & 0xFF, (address << 1) | 0x01]
+        )
 
         # tell it we want to read
-        resp = self._hid_xfer(
-            bytes([cmd, length & 0xFF, (length >> 8) & 0xFF, (address << 1) | 0x01])
-        )
+        resp = self._hid_xfer(command)
+        if resp[1] != 0x00 and not checked:
+            # the engine wasn't ready, so the chip didn't start the read
+            self._i2c_read_prepare(cmd)
+            resp = self._hid_xfer(command)
 
         # check for success
         if resp[1] != 0x00:
+            if cmd == 0x93:
+                # don't leave the write before it holding the bus
+                self._i2c_cancel()
             raise OSError("Unrecoverable I2C read failure")
 
         # and now the read part
@@ -482,8 +543,10 @@ class MCP2221:
             for i, k in enumerate(range(start, start + chunk)):
                 buffer[k] = resp[4 + i]
             start += chunk
+        # a zero-length read never saw the transfer finish
+        self._i2c_ready = length > 0
 
-    # pylint: enable=too-many-arguments
+    # pylint: enable=too-many-arguments,too-many-statements
 
     def _i2c_configure(self, baudrate=100000):
         """Configure I2C"""

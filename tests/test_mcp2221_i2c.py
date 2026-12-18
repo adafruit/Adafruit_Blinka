@@ -8,6 +8,7 @@ import atexit
 import importlib.util
 import sys
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -72,6 +73,8 @@ class ScriptedHID:
             raise item
         item = bytearray(item)
         item[0] = self.commands[-1][0]
+        if item[0] == 0x10:
+            item[2] = 0  # in a status reply byte 2 isn't the engine state
         return item
 
     def script(self, *reports):
@@ -97,6 +100,7 @@ def backend(monkeypatch):
     module.MCP2221_RETRY_MAX = 3
     try:
         yield module, device
+        assert not device.responses, "scripted replies left unused"
     finally:
         atexit.unregister(module.mcp2221.close)
         module.mcp2221.close()
@@ -113,7 +117,7 @@ def test_status_failure_is_oserror(backend, operation):
 @pytest.mark.parametrize("operation", ["i2c_writeto", "i2c_readfrom_into"])
 def test_cancel_failure_is_oserror(backend, operation):
     module, device = backend
-    device.script(response(state=1), response(result=1))
+    device.script(response(state=module.RESP_I2C_WRITINGNOSTOP), response(result=1))
     with pytest.raises(OSError, match="Couldn't cancel I2C"):
         getattr(module.mcp2221, operation)(0x59, bytearray(1))
 
@@ -126,20 +130,23 @@ def test_write_terminal_state_is_oserror(backend, state, phase):
     if phase == "command":
         reports.append(response(result=1, state=state))
     else:
-        reports.extend([response(), response(), response(state=state)])
+        reports.extend([response(), response(state=state)])
     device.script(*reports)
     with pytest.raises(OSError, match="Unrecoverable I2C state failure"):
         module.mcp2221.i2c_writeto(0x59, b"\x01")
 
 
-@pytest.mark.parametrize("phase", ["command", "completion"])
+@pytest.mark.parametrize("phase", ["command", "completion", "last-chunk"])
 def test_write_retry_exhaustion_is_oserror(backend, phase):
+    """Upstream waited on a last chunk's partial data indefinitely; now that
+    wait shares the completion retry limit."""
     module, device = backend
     if phase == "command":
         reports = [response()] + [response(result=1)] * module.MCP2221_RETRY_MAX
     else:
-        reports = [response(), response(), response()] + [
-            response(state=1)
+        state = 1 if phase == "completion" else module.RESP_I2C_PARTIALDATA
+        reports = [response(), response()] + [
+            response(state=state)
         ] * module.MCP2221_RETRY_MAX
     device.script(*reports)
     with pytest.raises(OSError, match="I2C write error[:,] max retries reached"):
@@ -148,7 +155,7 @@ def test_write_retry_exhaustion_is_oserror(backend, phase):
 
 def test_write_address_nack_remains_oserror(backend):
     module, device = backend
-    device.script(response(), response(), response(), response(nack=True))
+    device.script(response(), response(), response(nack=True))
     with pytest.raises(OSError, match="I2C slave address was NACK'd"):
         module.mcp2221.i2c_writeto(0x59, b"\x01")
 
@@ -195,8 +202,6 @@ def test_combined_transfer_propagates_oserror(backend, phase):
             response(),
             response(),
             response(state=module.RESP_I2C_WRITINGNOSTOP),
-            response(state=module.RESP_I2C_WRITINGNOSTOP),
-            response(state=module.RESP_I2C_WRITINGNOSTOP),
             response(),
             response(state=module.RESP_ADDR_NACK),
         ]
@@ -205,16 +210,35 @@ def test_combined_transfer_propagates_oserror(backend, phase):
         module.mcp2221.i2c_writeto_then_readfrom(0x59, b"\x01", bytearray(1))
 
 
-def test_scan_continues_after_command_nack(backend):
+def test_scan_continues_after_address_nack(backend):
     module, device = backend
-    successful_write = [response(), response(), response(), response()]
     device.script(
-        *successful_write,
+        # 8: first transfer, so the status is checked first
         response(),
-        response(result=1, state=module.RESP_ADDR_NACK),
-        *successful_write,
+        response(),
+        response(),
+        # 9: the engine is ready, so no check; the status reports the NACK
+        response(),
+        response(nack=True),
+        # 10: after the NACK, check, cancel, then write
+        response(state=module.RESP_I2C_WRADDRL_NACK, nack=True),
+        response(),
+        response(),
+        response(),
     )
     assert module.mcp2221.i2c_scan(start=8, end=10) == [8, 10]
+    assert [report[0] for report in device.commands] == [
+        0x10,
+        0x90,
+        0x10,
+        0x90,
+        0x10,
+        0x10,
+        0x10,
+        0x90,
+        0x10,
+    ]
+    assert device.commands[6][:3] == b"\x10\x00\x10"  # the cancel
     assert [report[3] for report in device.commands if report[0] == 0x90] == [
         8 << 1,
         9 << 1,
@@ -224,7 +248,7 @@ def test_scan_continues_after_command_nack(backend):
 
 def test_successful_write_preserves_chunking(backend):
     module, device = backend
-    device.script(*[response()] * 6)
+    device.script(*[response()] * 5)
     data = bytes(range(61))
     assert module.mcp2221.i2c_writeto(0x59, data) is None
     writes = [report for report in device.commands if report[0] == 0x90]
@@ -233,37 +257,17 @@ def test_successful_write_preserves_chunking(backend):
     assert writes[1][:5] == bytes([0x90, 61, 0, 0xB2, 60])
 
 
-@pytest.mark.parametrize("combined", [False, True])
-def test_successful_read_preserves_data_and_commands(backend, combined):
+def test_successful_read_preserves_data_and_commands(backend):
     module, device = backend
-    reports = []
-    if combined:
-        reports.extend(
-            [
-                response(),
-                response(),
-                response(state=module.RESP_I2C_WRITINGNOSTOP),
-                response(state=module.RESP_I2C_WRITINGNOSTOP),
-            ]
-        )
-    reports.extend(
-        [
-            response(state=module.RESP_I2C_WRITINGNOSTOP if combined else 0),
-            response(),
-            response(state=module.RESP_READ_COMPL, count=3, data=b"abc"),
-        ]
+    device.script(
+        response(),
+        response(),
+        response(state=module.RESP_READ_COMPL, count=3, data=b"abc"),
     )
-    device.script(*reports)
     buffer = bytearray(3)
-    if combined:
-        result = module.mcp2221.i2c_writeto_then_readfrom(0x59, b"\x01", buffer)
-        expected = [0x10, 0x94, 0x10, 0x10, 0x10, 0x93, 0x40]
-    else:
-        result = module.mcp2221.i2c_readfrom_into(0x59, buffer)
-        expected = [0x10, 0x91, 0x40]
-    assert result is None
+    assert module.mcp2221.i2c_readfrom_into(0x59, buffer) is None
     assert buffer == b"abc"
-    assert [report[0] for report in device.commands] == expected
+    assert [report[0] for report in device.commands] == [0x10, 0x91, 0x40]
 
 
 def test_hid_oserror_is_not_replaced(backend):
@@ -282,3 +286,229 @@ def test_gpio_configuration_error_remains_runtimeerror(backend):
     device.script(report)
     with pytest.raises(RuntimeError, match="Pin is not set for GPIO operation"):
         module.mcp2221.gpio_get_pin(0)
+
+
+def finish_a_write(module, device):
+    """Complete a one-byte write, leaving the driver's engine-ready flag set."""
+    device.script(*[response()] * 3)
+    module.mcp2221.i2c_writeto(0x59, b"\x01")
+    assert module.mcp2221._i2c_ready  # pylint: disable=protected-access
+
+
+def commands(device):
+    """Command bytes the driver sent since the last script()."""
+    return [report[0] for report in device.commands]
+
+
+def test_register_read_after_a_finished_transfer_takes_four_round_trips(backend):
+    module, device = backend
+    nostop = response(state=module.RESP_I2C_WRITINGNOSTOP)
+    data = response(state=module.RESP_READ_COMPL, count=1, data=b"x")
+    device.script(response(), response(), nostop, response(), data)
+    module.mcp2221.i2c_writeto_then_readfrom(0x59, b"\x01", bytearray(1))
+    assert commands(device) == [0x10, 0x94, 0x10, 0x93, 0x40]
+    device.script(response(), nostop, response(), data)
+    buffer = bytearray(1)
+    module.mcp2221.i2c_writeto_then_readfrom(0x59, b"\x01", buffer)
+    assert commands(device) == [0x94, 0x10, 0x93, 0x40]
+    assert buffer == b"x"
+
+
+def test_refused_again_after_the_check_is_still_an_error(backend):
+    module, device = backend
+    device.script(*[response()] * 3)
+    module.mcp2221.i2c_writeto(0x59, b"\x01")
+    refused = response(result=1, state=module.RESP_I2C_WRADDRL_NACK)
+    device.script(refused, response(), refused)
+    with pytest.raises(OSError, match="Unrecoverable I2C state failure"):
+        module.mcp2221.i2c_writeto(0x59, b"\x02")
+
+
+def test_read_failure_makes_the_next_transfer_check_first(backend):
+    module, device = backend
+    finish_a_write(module, device)
+    absent = response(
+        result=module.RESP_I2C_PARTIALDATA,
+        state=module.RESP_ADDR_NACK,
+        count=module.RESP_READ_ERR,
+    )
+    device.script(response(), *[absent] * module.MCP2221_RETRY_MAX)
+    with pytest.raises(OSError, match="max retries reached"):
+        module.mcp2221.i2c_readfrom_into(0x59, bytearray(1))
+    # the read itself skipped the check
+    assert commands(device) == [0x91] + [0x40] * module.MCP2221_RETRY_MAX
+    device.script(*[response()] * 3)
+    module.mcp2221.i2c_writeto(0x59, b"\x01")
+    assert commands(device) == [0x10, 0x90, 0x10]
+
+
+def test_plain_read_cancels_a_write_left_without_a_stop(backend):
+    """On hardware the chip refuses a plain read (0x91) while a write-no-stop
+    is pending; only the repeated-start read (0x93) continues it."""
+    module, device = backend
+    device.script(
+        response(state=module.RESP_I2C_WRITINGNOSTOP),
+        response(),
+        response(),
+        response(state=module.RESP_READ_COMPL, count=1, data=b"z"),
+    )
+    buffer = bytearray(1)
+    module.mcp2221.i2c_readfrom_into(0x59, buffer)
+    assert commands(device) == [0x10, 0x10, 0x91, 0x40]
+    assert device.commands[1][:3] == b"\x10\x00\x10"  # the cancel
+    assert buffer == b"z"
+
+
+def test_long_read_after_a_finished_transfer(backend):
+    module, device = backend
+    finish_a_write(module, device)
+    device.script(
+        response(),
+        response(state=module.RESP_READ_PARTIAL, count=60, data=bytes(4)),
+        response(state=module.RESP_READ_COMPL, count=4, data=b"abcd"),
+    )
+    buffer = bytearray(64)
+    module.mcp2221.i2c_readfrom_into(0x59, buffer)
+    assert commands(device) == [0x91, 0x40, 0x40]
+    assert buffer[60:] == b"abcd"
+    assert module.mcp2221._i2c_ready  # pylint: disable=protected-access
+
+
+def test_zero_length_read_leaves_the_next_transfer_checking(backend):
+    module, device = backend
+    finish_a_write(module, device)
+    device.script(response())
+    module.mcp2221.i2c_readfrom_into(0x59, bytearray(0))
+    assert commands(device) == [0x91]
+    assert not module.mcp2221._i2c_ready  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("left, data", [(0x45, b"\x02"), (0x25, b"\x02"), (0x25, b"")])
+def test_write_refused_by_an_engine_left_busy_cancels_and_resends(backend, left, data):
+    """On hardware, a write sent while the engine is still in a write-no-stop
+    (0x45) or holds an earlier NACK (0x25) is refused with result 1 and that
+    state, and isn't started. A zero-length write takes the same path."""
+    module, device = backend
+    finish_a_write(module, device)
+    device.script(
+        response(result=1, state=left),
+        response(state=left),
+        response(),
+        response(),
+        response(),
+    )
+    module.mcp2221.i2c_writeto(0x59, data)
+    assert commands(device) == [0x90, 0x10, 0x10, 0x90, 0x10]
+    assert device.commands[2][:3] == b"\x10\x00\x10"  # the cancel
+    assert (
+        device.commands[3][: 4 + len(data)] == bytes([0x90, len(data), 0, 0xB2]) + data
+    )
+
+
+@pytest.mark.parametrize(
+    "left, refusals, sent, error",
+    [
+        # a plain read cancels whatever the engine holds and resends once
+        (0x25, 1, [0x91, 0x10, 0x10, 0x91, 0x40], None),
+        # a plain read can't continue a write left without a stop
+        (0x45, 1, [0x91, 0x10, 0x10, 0x91, 0x40], None),
+        (0x25, 2, [0x91, 0x10, 0x10, 0x91], "Unrecoverable I2C read failure"),
+        # The write before a repeated-start read is still pending: resend the
+        # read once without a cancel. If it's refused again, free the bus.
+        (0x45, 1, [0x93, 0x10, 0x93, 0x40], None),
+        (0x45, 2, [0x93, 0x10, 0x93, 0x10], "Unrecoverable I2C read failure"),
+        # The write is gone: free the bus and raise, so the caller redoes the
+        # whole transfer.
+        (0x25, 1, [0x93, 0x10, 0x10], "was lost"),
+        (0x00, 1, [0x93, 0x10], "was lost"),
+        # A repeated-start read that has to check the engine first follows
+        # the same rule.
+        (0x45, 0, [0x10, 0x93, 0x40], None),
+        (0x25, 0, [0x10, 0x10], "was lost"),
+        (0x00, 0, [0x10], "was lost"),
+    ],
+)
+def test_read_refused_by_an_engine_left_busy(backend, left, refusals, sent, error):
+    """sent: commands from the read on. The first status reply reports the
+    engine state `left`; every later 0x10 must be a cancel."""
+    module, device = backend
+    read = 0x91 if 0x91 in sent else 0x93
+    state = response(state=left)
+    replies = []
+    for command in sent:
+        if command == 0x10:
+            replies.append(state)
+            state = response()  # the rest are cancels
+        elif command == 0x40:
+            replies.append(response(state=module.RESP_READ_COMPL, count=1, data=b"y"))
+        else:
+            replies.append(response(result=1) if refusals else response())
+            refusals = max(refusals - 1, 0)
+    buffer = bytearray(1)
+    with pytest.raises(OSError, match=error) if error else nullcontext():
+        if sent[0] == 0x10:
+            # Not reachable from the public calls: writeto_then_readfrom()
+            # only reads after its write finished, so the engine is ready.
+            device.script(*replies)
+            module.mcp2221._i2c_read(  # pylint: disable=protected-access
+                0x93, 0x59, buffer
+            )
+        elif read == 0x91:
+            finish_a_write(module, device)
+            device.script(*replies)
+            module.mcp2221.i2c_readfrom_into(0x59, buffer)
+        else:
+            finish_a_write(module, device)
+            nostop = response(state=module.RESP_I2C_WRITINGNOSTOP)
+            device.script(response(), nostop, *replies)
+            module.mcp2221.i2c_writeto_then_readfrom(0x59, b"\x01", buffer)
+    if commands(device)[0] == 0x94:
+        assert commands(device)[:2] == [0x94, 0x10]
+        del device.commands[:2]
+    assert commands(device) == sent
+    # one status query, then cancels
+    queries = [report[:3] for report in device.commands if report[0] == 0x10]
+    assert queries == [b"\x10\x00\x00"] + [b"\x10\x00\x10"] * (len(queries) - 1)
+    assert all(
+        report[:4] == bytes([read, 1, 0, 0xB3])
+        for report in device.commands
+        if report[0] == read
+    )
+    assert buffer == (b"\x00" if error else b"y")
+    ready = module.mcp2221._i2c_ready  # pylint: disable=protected-access
+    assert ready == (error is None)
+
+
+def test_long_write_waits_between_chunks_and_retries_a_busy_chunk(backend):
+    """Only a refusal of the first chunk means the engine was left busy; a
+    later chunk refused as busy is resent without a cancel."""
+    module, device = backend
+    finish_a_write(module, device)
+    partial = response(state=module.RESP_I2C_PARTIALDATA)
+    device.script(
+        response(),
+        partial,
+        partial,
+        response(state=module.RESP_I2C_MOREDATA),
+        response(result=1, state=module.RESP_I2C_PARTIALDATA),
+        response(),
+        response(),
+    )
+    module.mcp2221.i2c_writeto(0x59, bytes(61))
+    assert commands(device) == [0x90, 0x10, 0x10, 0x10, 0x90, 0x90, 0x10]
+
+
+def test_nack_flag_from_an_earlier_transfer_is_ignored_while_sending(backend):
+    """A cancel leaves an earlier NACK flag set. On hardware the chip clears it
+    when the next transfer starts, but it is not trusted while data goes out.
+    The write still succeeds if it finishes on the last allowed poll."""
+    module, device = backend
+    sending = response(state=module.RESP_I2C_PARTIALDATA, nack=True)
+    device.script(
+        response(),
+        response(),
+        *[sending] * (module.MCP2221_RETRY_MAX - 1),
+        response(),
+    )
+    module.mcp2221.i2c_writeto(0x59, bytes(10))
+    assert commands(device) == [0x10, 0x90] + [0x10] * module.MCP2221_RETRY_MAX
