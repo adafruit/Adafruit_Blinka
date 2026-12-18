@@ -45,6 +45,29 @@ fallback by catching an error from ``import digitalio`` or Raspberry Pi
 ``import pwmio`` must also handle errors when constructing ``DigitalInOut`` or
 ``PWMOut``.
 
+Supervisor
+----------
+
+Blinka provides the read-only ``supervisor.runtime.usb_connected`` property on
+CPython. It polls the Linux USB device controller bound to Blinka's
+``usb_hid`` gadget. It is true only if the controller reports ``configured``,
+not merely because a cable is attached. It returns false on non-Linux
+systems, when the controller state is unavailable, or when the kernel
+reports suspension through the controller's ``gadget/suspended`` attribute.
+If that path is absent (including on older kernels with a different sysfs
+layout), Blinka falls back to the controller state. Linux may retain
+``configured`` after the host clears its configuration. The result is not a
+guarantee that the next HID write will succeed.
+
+Importing ``supervisor`` does not configure a gadget or import ``usb_hid``.
+Programs using Adafruit CircuitPython HID may now wait for USB enumeration
+when constructing a USB HID device. Supply a finite ``timeout`` if the program
+must not wait indefinitely. Other CircuitPython supervisor APIs, including
+primary display management, are not implemented by this initial subset.
+
+Blinka's ``supervisor`` is unrelated to the Python process-manager package of
+the same name. Use separate virtual environments if both are needed.
+
 MCP2222 USB bridge
 ------------------
 
