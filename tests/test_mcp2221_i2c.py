@@ -324,7 +324,10 @@ def test_refused_again_after_the_check_is_still_an_error(backend):
         module.mcp2221.i2c_writeto(0x59, b"\x02")
 
 
-def test_read_failure_makes_the_next_transfer_check_first(backend):
+def test_read_address_nack_from_partial_reply_fails_at_once(backend):
+    """An absent address answers a read fetch with PARTIALDATA and a NACK in
+    resp[2]. Report the NACK on the first fetch instead of retrying to the
+    limit, and keep the next transfer checking the engine state first."""
     module, device = backend
     finish_a_write(module, device)
     absent = response(
@@ -332,11 +335,12 @@ def test_read_failure_makes_the_next_transfer_check_first(backend):
         state=module.RESP_ADDR_NACK,
         count=module.RESP_READ_ERR,
     )
-    device.script(response(), *[absent] * module.MCP2221_RETRY_MAX)
-    with pytest.raises(OSError, match="max retries reached"):
+    device.script(response(), absent)
+    with pytest.raises(OSError, match="I2C NACK"):
         module.mcp2221.i2c_readfrom_into(0x59, bytearray(1))
-    # the read itself skipped the check
-    assert commands(device) == [0x91] + [0x40] * module.MCP2221_RETRY_MAX
+    # the read stopped after its first fetch
+    assert commands(device) == [0x91, 0x40]
+    # the failed read cleared the ready flag, so the next transfer checks first
     device.script(*[response()] * 3)
     module.mcp2221.i2c_writeto(0x59, b"\x01")
     assert commands(device) == [0x10, 0x90, 0x10]
