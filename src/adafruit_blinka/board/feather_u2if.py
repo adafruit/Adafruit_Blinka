@@ -36,6 +36,8 @@ A1 = pin.GP27
 A2 = pin.GP28
 # A3 = pin.GP29 # not currently supported in firmware
 
+LED = pin.GP13
+
 NEOPIXEL = pin.GP16
 
 SCL = pin.GP3

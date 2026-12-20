@@ -47,6 +47,8 @@ SCLK = SCK = pin.GP18
 MOSI = pin.GP19
 MISO = pin.GP20
 
+LED = pin.GP11
+
 NEOPIXEL = pin.GP17
 NEOPIXEL_POWER = pin.GP16
 
