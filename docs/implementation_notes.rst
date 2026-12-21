@@ -63,7 +63,18 @@ Importing ``supervisor`` does not configure a gadget or import ``usb_hid``.
 Programs using Adafruit CircuitPython HID may now wait for USB enumeration
 when constructing a USB HID device. Supply a finite ``timeout`` if the program
 must not wait indefinitely. Other CircuitPython supervisor APIs, including
-primary display management, are not implemented by this initial subset.
+VM reload and terminal management, are not implemented.
+
+With a compatible version of the optional Adafruit Blinka Displayio package,
+``supervisor.runtime.display`` selects the primary display in the current Python
+process. It starts as ``None``. Assign an active Displayio display to select it,
+or assign ``None`` to clear the selection without closing the display. Deinitializing
+the selected display clears it automatically. Creating a display does not select
+it. Blinka does not route Python's terminal output to the selected display or
+preserve it after the process exits.
+
+Reading the property with an older Displayio package, or with no Displayio
+loaded, returns ``None``. Accessing the property does not import Displayio.
 
 Blinka's ``supervisor`` is unrelated to the Python process-manager package of
 the same name. Use separate virtual environments if both are needed.

@@ -21,6 +21,13 @@ FUNCTION = "/sys/class/udc/test-udc/function"
 SUSPENDED = "/sys/class/udc/test-udc/gadget/suspended"
 
 
+def _load_supervisor():
+    spec = importlib.util.spec_from_file_location("_test_supervisor", SOURCE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.fixture
 def gadget(monkeypatch):
     """Prevent USB HID initialization and record all sysfs reads in memory."""
@@ -37,16 +44,14 @@ def gadget(monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setitem(sys.modules, "usb_hid", None)
-    spec = importlib.util.spec_from_file_location("_test_supervisor", SOURCE)
-    module = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as patch:
         patch.setattr(sys, "platform", "linux")
-        spec.loader.exec_module(module)
+        module = _load_supervisor()
     assert not reads, "importing supervisor must not inspect sysfs"
     return SimpleNamespace(module=module, files=files, reads=reads)
 
 
-def test_runtime_is_read_only_singleton(gadget):
+def test_runtime_singleton_and_read_only_usb(gadget):
     runtime = gadget.module.runtime
     assert isinstance(runtime, gadget.module.Runtime)
     with pytest.raises(TypeError):
@@ -54,6 +59,85 @@ def test_runtime_is_read_only_singleton(gadget):
     with pytest.raises(AttributeError):
         runtime.usb_connected = True
     assert gadget.module.runtime is runtime
+    assert not gadget.reads
+
+
+def test_display_access_does_not_import_displayio(monkeypatch):
+    blocked = {"displayio", "busdisplay", "epaperdisplay", "framebufferio"}
+    for name in blocked:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def find_spec(fullname, _path=None, _target=None):
+        if fullname.split(".", 1)[0] in blocked:
+            pytest.fail(f"supervisor unexpectedly tried to import {fullname}")
+
+    finder = SimpleNamespace(find_spec=find_spec)
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    runtime = _load_supervisor().runtime
+    assert runtime.display is None
+    runtime.display = None
+    with pytest.raises(TypeError, match="Adafruit-Blinka-Displayio"):
+        runtime.display = object()
+    assert not blocked.intersection(sys.modules)
+
+
+@pytest.mark.parametrize("hook", [None, "_get_primary_display", "_set_primary_display"])
+def test_display_requires_compatible_hook_pair(gadget, monkeypatch, hook):
+    def unexpected_call(*_args):
+        pytest.fail("an incomplete Displayio hook pair must not be used")
+
+    displayio = SimpleNamespace()
+    if hook is not None:
+        setattr(displayio, hook, unexpected_call)
+    monkeypatch.setitem(sys.modules, "displayio", displayio)
+    runtime = gadget.module.runtime
+    assert runtime.display is None
+    runtime.display = None
+    with pytest.raises(TypeError, match="Adafruit-Blinka-Displayio"):
+        runtime.display = object()
+    assert not gadget.reads
+
+
+def test_display_delegates_without_caching_selection(gadget, monkeypatch):
+    assigned, rejected = object(), object()
+    invalid = TypeError("display is not registered")
+    current = None
+    writes = []
+
+    def get_primary_display():
+        return current
+
+    def set_primary_display(value):
+        nonlocal current
+        if value is rejected:
+            raise invalid
+        writes.append(value)
+        current = value
+
+    runtime = gadget.module.runtime
+    monkeypatch.setitem(
+        sys.modules,
+        "displayio",
+        SimpleNamespace(
+            _get_primary_display=get_primary_display,
+            _set_primary_display=set_primary_display,
+        ),
+    )
+    assert runtime.display is None
+    runtime.display = assigned
+    assert runtime.display is assigned
+    with pytest.raises(TypeError) as error:
+        runtime.display = rejected
+    assert error.value is invalid
+    assert runtime.display is assigned
+    runtime.display = None
+    assert runtime.display is None
+    assert writes == [assigned, None]
+
+    # Displayio can independently clear the live state when it releases a display.
+    runtime.display = assigned
+    current = None
+    assert runtime.display is None
     assert not gadget.reads
 
 
