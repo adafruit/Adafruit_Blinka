@@ -520,14 +520,18 @@ class MCP2221:
             for _ in range(MCP2221_RETRY_MAX):
                 # the actual read
                 resp = self._hid_xfer(b"\x40")
+                # An absent address answers the fetch with PARTIALDATA plus
+                # RESP_ADDR_NACK in resp[2]. Check the NACK before treating
+                # the reply as pending data, or the read burns all retries
+                # before reporting the NACK.
+                if resp[2] == RESP_ADDR_NACK:
+                    raise OSError("I2C NACK")
                 # check for success
                 if resp[1] == RESP_I2C_PARTIALDATA:
                     time.sleep(0.001)
                     continue
                 if resp[1] != 0x00:
                     raise OSError("Unrecoverable I2C read failure")
-                if resp[2] == RESP_ADDR_NACK:
-                    raise OSError("I2C NACK")
                 if resp[3] == 0x00 and resp[2] == 0x00:
                     break
                 if resp[3] == RESP_READ_ERR:
