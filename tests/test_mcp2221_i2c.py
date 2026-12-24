@@ -346,6 +346,32 @@ def test_read_address_nack_from_partial_reply_fails_at_once(backend):
     assert commands(device) == [0x10, 0x90, 0x10]
 
 
+def test_absent_address_write_then_read_both_nack_at_once(backend):
+    """Issue #1177's sequence: the write NACKs, then the read finds the
+    engine in the address-NACK state, cancels, and NACKs on its first fetch."""
+    module, device = backend
+    device.script(response(), response(), response(nack=True))
+    with pytest.raises(OSError, match="I2C slave address was NACK'd"):
+        module.mcp2221.i2c_writeto(0x50, b"\x00")
+    assert commands(device) == [0x10, 0x90, 0x10]
+
+    absent = response(
+        result=module.RESP_I2C_PARTIALDATA,
+        state=module.RESP_ADDR_NACK,
+        count=module.RESP_READ_ERR,
+    )
+    device.script(
+        response(state=module.RESP_ADDR_NACK),  # check: left in address NACK
+        response(),  # cancel
+        response(),  # 0x91 accepted
+        absent,  # first fetch
+    )
+    with pytest.raises(OSError, match="I2C NACK"):
+        module.mcp2221.i2c_readfrom_into(0x50, bytearray(1))
+    assert commands(device) == [0x10, 0x10, 0x91, 0x40]
+    assert device.commands[1][:3] == b"\x10\x00\x10"  # the cancel
+
+
 def test_plain_read_cancels_a_write_left_without_a_stop(backend):
     """On hardware the chip refuses a plain read (0x91) while a write-no-stop
     is pending; only the repeated-start read (0x93) continues it."""
