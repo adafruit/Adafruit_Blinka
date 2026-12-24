@@ -46,6 +46,8 @@ class RP2040_u2if:
 
     # MISC
     RESP_OK = 0x01
+    # Reply status for a command the firmware does not have
+    RESP_UNKNOWN_COMMAND = 0xFF
     SYS_RESET = 0x10
 
     # Writes larger than this many bytes go over the USB serial (CDC) port.
@@ -499,7 +501,10 @@ class RP2040_u2if:
     def _i2c_write_then_read(
         self, address, buffer_w, buffer_r, start_w=0, end_w=None, start_r=0, end_r=None
     ):
-        """Write data to an address, then read data back and into the buffer"""
+        """Write data to an address, then read data back and into the buffer,
+        as one transaction. Raises NotImplementedError if the firmware does not
+        have the command.
+        """
         if self._i2c_index is None:
             raise RuntimeError("I2C bus not initialized.")
 
@@ -519,9 +524,11 @@ class RP2040_u2if:
 
         resp = self._hid_xfer(
             bytes([write_then_read_cmd, address, stop_flag, write_size, read_size])
-            + buffer_w,
+            + bytes(buffer_w[start_w:end_w]),
             True,
         )
+        if resp[1] == self.RESP_UNKNOWN_COMMAND:
+            raise NotImplementedError("Firmware does not support I2C write_then_read")
         if resp[1] != self.RESP_OK:
             raise RuntimeError("I2C write_then_read error")
         # move into buffer
@@ -553,7 +560,16 @@ class RP2040_u2if:
         if self._i2c_index is None:
             raise RuntimeError("I2C bus not initialized.")
 
-        if not self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE:
+        out_end = out_end if out_end is not None else len(out_buffer)
+        in_end = in_end if in_end is not None else len(in_buffer)
+
+        # The single command must fit in one 64-byte report: 5 header bytes
+        # and up to 59 bytes to write. Its reply has 2 header bytes and up to
+        # 62 bytes read. Larger or empty transfers use a separate write and
+        # read, as on older firmware.
+        fits = 0 < out_end - out_start <= 59 and 0 < in_end - in_start <= 62
+
+        if fits and not self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE:
             try:
                 self._i2c_write_then_read(
                     address,
@@ -565,9 +581,10 @@ class RP2040_u2if:
                     end_r=in_end,
                 )
                 return
-            except RuntimeError:
-                # Firmware may not support write_then_read; fall back
-                # to separate write + read for this and future calls.
+            except NotImplementedError:
+                # Older firmware does not have the command. Use a separate
+                # write and read for this and later calls. Other errors, such
+                # as a NACK, are raised: retrying would repeat the write.
                 self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE = True
         self._i2c_write(address, out_buffer, out_start, out_end, False)
         self._i2c_read(address, in_buffer, in_start, in_end)
