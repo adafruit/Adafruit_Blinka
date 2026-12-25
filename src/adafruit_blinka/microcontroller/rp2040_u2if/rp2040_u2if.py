@@ -54,6 +54,11 @@ class RP2040_u2if:
     STREAM_ANNOUNCE_TIMEOUT = 2.0
     # Seconds to wait for the reply to a NeoPixel pin setup command.
     SETUP_REPLY_TIMEOUT = 2.0
+    # Seconds to wait for the reply to any other command. A command moves at
+    # most one report of data (62 bytes) on the bus, about 0.5 s at most even
+    # at the slowest I2C clock the RP2040 can make, so the rest is left for
+    # clock stretching.
+    REPLY_TIMEOUT = 2.0
     # Seconds added to twice the expected bus time when waiting for completion.
     STREAM_TIMEOUT_MARGIN = 2.0
 
@@ -156,13 +161,14 @@ class RP2040_u2if:
         self._hid.write(b"\0" + report + b"\0" * (64 - len(report)))
 
     def _hid_xfer(self, report, response=True):
-        """Perform HID Transfer"""
-        self._hid_send(report, response)
+        """Perform HID Transfer
+
+        With response, returns the 64-byte reply, or raises TimeoutError if
+        none arrives within REPLY_TIMEOUT seconds.
+        """
         if response:
-            # return is 64 byte response report
-            resp = self._hid.read(64)
-            self._hid_in_sync = True
-            return resp
+            return self._hid_request(report, self.REPLY_TIMEOUT)
+        self._hid_send(report, False)
         return None
 
     def _hid_request(self, report, timeout, completion_follows=False):
@@ -184,24 +190,20 @@ class RP2040_u2if:
         self._hid_in_sync = True
         return resp
 
-    def _hid_read_until(self, report_id, timeout=None):
+    def _hid_read_until(self, report_id, timeout):
         """Read HID reports until one with report_id arrives, skipping others.
 
-        timeout is in seconds; None waits forever, like the rest of the driver.
-        Raises TimeoutError when the deadline passes.
+        timeout is in seconds. Raises TimeoutError when the deadline passes.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = time.monotonic() + timeout
         while True:
-            if deadline is None:
-                resp = self._hid.read(64)
-            else:
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise TimeoutError(
-                        f"u2if: no 0x{report_id:02X} report within {timeout:.1f} s"
-                    )
-                # hidapi returns an empty list when the timeout expires
-                resp = self._hid.read(64, remaining_ms)
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise TimeoutError(
+                    f"u2if: no 0x{report_id:02X} report within {timeout:.1f} s"
+                )
+            # hidapi returns an empty list when the timeout expires
+            resp = self._hid.read(64, remaining_ms)
             if resp and resp[0] == report_id:
                 return resp
 
