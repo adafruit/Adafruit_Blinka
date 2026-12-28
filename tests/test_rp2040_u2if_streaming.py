@@ -913,6 +913,48 @@ def test_interrupted_plain_command_stops_later_commands(u2if):
         u2if.driver.gpio_init_pin(3, 1, 0)
 
 
+# Plain commands (GPIO, ADC, PWM, I2C, SPI over HID) wait 2 s for their reply
+PLAIN_COMMANDS = {
+    "gpio-init": lambda d: d.gpio_init_pin(3, 1, 0),
+    "adc-get": lambda d: d.adc_get_value(26),
+    "pwm-init": lambda d: d.pwm_configure(SimpleNamespace(id=3)),
+    "i2c-init": lambda d: d.i2c_configure(100_000),
+    "i2c-write": lambda d: d.i2c_writeto(0x50, b"\x00"),
+    "i2c-read": lambda d: d.i2c_readfrom_into(0x50, bytearray(2)),
+    "i2c-write-read": lambda d: d.i2c_writeto_then_readfrom(0x50, b"\0", bytearray(2)),
+    "spi-init": lambda d: d.spi_configure(1_000_000),
+    "spi-write": lambda d: d.spi_write(bytes(10)),
+    "spi-read": lambda d: d.spi_readinto(bytearray(10)),
+}
+
+
+@pytest.mark.parametrize("command", PLAIN_COMMANDS.values(), ids=PLAIN_COMMANDS)
+def test_missing_plain_reply_times_out_and_stops_later_commands(u2if, command):
+    u2if.driver.i2c_set_port(0)
+    command(u2if.driver)
+    assert set(u2if.hid.read_timeouts) == {2000}
+    u2if.hid.silent_ids.update(range(256))  # the board stops replying
+    sent, start = len(u2if.hid.reports), u2if.clock.now
+    with pytest.raises(TimeoutError, match="report within 2.0 s"):
+        command(u2if.driver)
+    assert u2if.clock.now - start == pytest.approx(2.0, abs=0.01)
+    assert len(u2if.hid.reports) == sent + 1
+    # not taken as firmware without write-then-read; later commands raise
+    assert not u2if.driver.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE
+    u2if.hid.silent_ids.clear()
+    u2if.hid.queue.append(report(u2if.hid.reports[-1][0], OK))  # the late reply
+    with pytest.raises(OSError, match="timed out"):
+        command(u2if.driver)
+    assert len(u2if.hid.reports) == sent + 1
+
+
+def test_stale_report_does_not_pass_for_a_plain_reply(u2if):
+    u2if.driver.i2c_set_port(0)
+    u2if.hid.queue.append(report(SPI0_STREAM, NOK))  # e.g. a late completion
+    u2if.driver.i2c_configure(100_000)
+    assert not u2if.hid.queue
+
+
 # neopixel.py: Blinka's 3 bytes per pixel to the firmware's 4
 NEOPIXEL_SOURCE = SOURCE.with_name("neopixel.py")
 
