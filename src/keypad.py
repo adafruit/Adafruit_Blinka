@@ -253,7 +253,8 @@ class Keys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._currently_pressed = self._previously_pressed = [False] * self.key_count
+        self._currently_pressed = [False] * self.key_count
+        self._previously_pressed = [False] * self.key_count
 
     @property
     def key_count(self):
@@ -348,7 +349,8 @@ class KeyMatrix(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._previously_pressed = self._currently_pressed = [False] * self.key_count
+        self._currently_pressed = [False] * self.key_count
+        self._previously_pressed = [False] * self.key_count
 
     def _row_column_to_key_number(self, row, column):
         return row * len(self._column_digitalinouts) + column
@@ -460,7 +462,8 @@ class ShiftRegisterKeys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._currently_pressed = self._previously_pressed = [False] * self._key_count
+        self._currently_pressed = [False] * self._key_count
+        self._previously_pressed = [False] * self._key_count
 
     @property
     def key_count(self):
