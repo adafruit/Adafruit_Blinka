@@ -157,6 +157,7 @@ class _KeysBase:
         self._last_scan = time.monotonic()
         self._events = EventQueue(max_events)
         self._scanning_function = scanning_function
+        self._scan_lock = threading.Lock()
         self._stop_scanning = threading.Event()
         self._scan_thread = threading.Thread(target=self._scanning_loop, daemon=True)
         self._scan_thread.start()
@@ -168,7 +169,10 @@ class _KeysBase:
 
     def deinit(self):
         """Stop scanning"""
-        self._stop_scanning.set()
+        # The lock waits for a reset() that is scanning, because the pins are
+        # released after this. Joining needs it free, or the thread can't finish.
+        with self._scan_lock:
+            self._stop_scanning.set()
         if self._scan_thread.is_alive():
             self._scan_thread.join()
 
@@ -183,15 +187,26 @@ class _KeysBase:
         """
         self.deinit()
 
+    def _check_for_deinit(self):
+        if self._stop_scanning.is_set():
+            raise ValueError("Object has been deinitialized and can no longer be used")
+
+    def _scan_now(self):
+        """Scan once and restart the interval. Call it with ``_scan_lock`` held."""
+        self._last_scan = time.monotonic()
+        self._scanning_function()
+
     def _scanning_loop(self):
         while not self._stop_scanning.is_set():
-            remaining_delay = self._interval - (time.monotonic() - self._last_scan)
+            # Check the time with the lock held, because reset() scans too
+            with self._scan_lock:
+                remaining_delay = self._interval - (time.monotonic() - self._last_scan)
+                if remaining_delay <= 0:
+                    self._scan_now()
             # Wait on the stop event rather than sleep, so that deinit() returns
             # within one interval instead of never
-            if remaining_delay > 0 and self._stop_scanning.wait(remaining_delay):
-                break
-            self._last_scan = time.monotonic()
-            self._scanning_function()
+            if remaining_delay > 0:
+                self._stop_scanning.wait(remaining_delay)
 
 
 class Keys(_KeysBase):
@@ -253,7 +268,11 @@ class Keys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._currently_pressed = self._previously_pressed = [False] * self.key_count
+        with self._scan_lock:
+            self._check_for_deinit()
+            self._currently_pressed = [False] * self.key_count
+            self._previously_pressed = [False] * self.key_count
+            self._scan_now()
 
     @property
     def key_count(self):
@@ -348,7 +367,11 @@ class KeyMatrix(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._previously_pressed = self._currently_pressed = [False] * self.key_count
+        with self._scan_lock:
+            self._check_for_deinit()
+            self._currently_pressed = [False] * self.key_count
+            self._previously_pressed = [False] * self.key_count
+            self._scan_now()
 
     def _row_column_to_key_number(self, row, column):
         return row * len(self._column_digitalinouts) + column
@@ -460,7 +483,11 @@ class ShiftRegisterKeys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._currently_pressed = self._previously_pressed = [False] * self._key_count
+        with self._scan_lock:
+            self._check_for_deinit()
+            self._currently_pressed = [False] * self._key_count
+            self._previously_pressed = [False] * self._key_count
+            self._scan_now()
 
     @property
     def key_count(self):
