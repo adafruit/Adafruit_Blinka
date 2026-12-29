@@ -5,6 +5,7 @@
 
 import importlib
 import sys
+import threading
 import types
 
 import pytest
@@ -77,3 +78,38 @@ def test_reset_after_deinit_raises(keypad, name):
     scanner.deinit()
     with pytest.raises(ValueError):
         scanner.reset()
+
+
+@pytest.mark.parametrize("name", ["Keys", "KeyMatrix", "ShiftRegisterKeys"])
+def test_deinit_waits_for_the_scan_in_reset(keypad, monkeypatch, name):
+    scanner = make_scanner(keypad, name)
+    scanning = threading.Event()
+    resume = threading.Event()
+    calls = []
+    scan = scanner._scanning_function  # pylint: disable=protected-access
+
+    def paused_scan():
+        scanning.set()
+        resume.wait(10)
+        scan()
+        calls.append("scan done")
+
+    monkeypatch.setattr(scanner, "_scanning_function", paused_scan)
+    monkeypatch.setattr(
+        FakeDigitalInOut, "deinit", lambda self: calls.append("pin released")
+    )
+
+    resetting = threading.Thread(target=scanner.reset, daemon=True)
+    resetting.start()
+    assert scanning.wait(10)
+    stopping = threading.Thread(target=scanner.deinit, daemon=True)
+    stopping.start()
+    stopping.join(0.2)
+    assert not calls
+
+    resume.set()
+    resetting.join(10)
+    stopping.join(10)
+    assert not resetting.is_alive() and not stopping.is_alive()
+    assert calls[0] == "scan done"
+    assert set(calls[1:]) == {"pin released"}

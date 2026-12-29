@@ -169,7 +169,10 @@ class _KeysBase:
 
     def deinit(self):
         """Stop scanning"""
-        self._stop_scanning.set()
+        # The lock waits for a reset() that is scanning, because the pins are
+        # released after this. Joining needs it free, or the thread can't finish.
+        with self._scan_lock:
+            self._stop_scanning.set()
         if self._scan_thread.is_alive():
             self._scan_thread.join()
 
@@ -265,8 +268,8 @@ class Keys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._check_for_deinit()
         with self._scan_lock:
+            self._check_for_deinit()
             self._currently_pressed = [False] * self.key_count
             self._previously_pressed = [False] * self.key_count
             self._scan_now()
@@ -364,8 +367,8 @@ class KeyMatrix(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._check_for_deinit()
         with self._scan_lock:
+            self._check_for_deinit()
             self._currently_pressed = [False] * self.key_count
             self._previously_pressed = [False] * self.key_count
             self._scan_now()
@@ -480,8 +483,8 @@ class ShiftRegisterKeys(_KeysBase):
         Any key that is already pressed at the time of this call will therefore immediately cause
         a new key-pressed event to occur.
         """
-        self._check_for_deinit()
         with self._scan_lock:
+            self._check_for_deinit()
             self._currently_pressed = [False] * self._key_count
             self._previously_pressed = [False] * self._key_count
             self._scan_now()
