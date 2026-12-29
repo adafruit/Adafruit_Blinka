@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Blinka contributors
+#
+# SPDX-License-Identifier: Unlicense
+name: Check Blinka Website Boards
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout current repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout website
+        uses: actions/checkout@v4
+        with:
+          repository: adafruit/circuitpython-org
+          ref: main
+          path: website
+          sparse-checkout: _blinka
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
+      - name: Install board detection constants
+        # Use the minimum version declared by the Blinka release being checked.
+        run: |
+          version=$(sed -n 's/.*"Adafruit-PlatformDetect>=\([^"]*\)".*/\1/p' setup.py)
+          test -n "$version"
+          python -m pip install "Adafruit-PlatformDetect==$version"
+      - name: Report missing boards
+        run: |
+          git -C website rev-parse HEAD
+          python scripts/check_website_boards.py website > missing-boards.md
+          cat missing-boards.md
+          cat missing-boards.md >> "$GITHUB_STEP_SUMMARY"
