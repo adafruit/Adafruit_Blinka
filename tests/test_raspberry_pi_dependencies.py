@@ -125,7 +125,7 @@ def assert_minimal_requirements(requirements, environment):
     assert set(requirements).isdisjoint(BOARD_REQUIREMENTS)
     assert set(requirements) == CORE_REQUIREMENTS | {"sysv-ipc", "tomli"}
     for name, specifier in (
-        ("adafruit-platformdetect", ">=3.91.0"),
+        ("adafruit-platformdetect", ">=3.92.0"),
         ("packaging", ">=20.0"),
     ):
         requirement = requirements[name]

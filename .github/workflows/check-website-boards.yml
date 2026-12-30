@@ -36,10 +36,10 @@ jobs:
         run: |
           version=$(sed -n 's/.*"Adafruit-PlatformDetect>=\([^"]*\)".*/\1/p' setup.py)
           test -n "$version"
-          python -m pip install "Adafruit-PlatformDetect==$version"
-      - name: Report missing boards
+          python -m pip install "Adafruit-PlatformDetect==$version" PyYAML
+      - name: Report unmatched board IDs
         run: |
           git -C website rev-parse HEAD
-          python scripts/check_website_boards.py website > missing-boards.md
-          cat missing-boards.md
-          cat missing-boards.md >> "$GITHUB_STEP_SUMMARY"
+          python scripts/check_website_boards.py website > unmatched-board-ids.md
+          cat unmatched-board-ids.md
+          cat unmatched-board-ids.md >> "$GITHUB_STEP_SUMMARY"
