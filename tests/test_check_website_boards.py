@@ -91,7 +91,7 @@ class TestWebsiteBoards(unittest.TestCase):
             with self.subTest(imports=imports), self.assertRaises(ValueError):
                 CHECK.supported_board_ids(imports, self.constants)
 
-    def test_metadata_not_filename(self):
+    def test_explicit_ids_and_all_matching_pages(self):
         routes = {
             "any_raspberry_pi_40_pin": "pi",
             "BOARD_A": "module",
@@ -101,41 +101,67 @@ class TestWebsiteBoards(unittest.TestCase):
             root = Path(temp)
             directory = root / "_blinka"
             directory.mkdir()
-            for filename, board_id in (
-                ("not-the-board-id", "pi_5"),
-                ("different-name", "board-a"),
-                ("board_b", "not_board_b"),
-                ("unrelated", "unsupported"),
+            for filename, metadata in (
+                (
+                    "first",
+                    "board_id: page_one\nplatformdetect_ids: [BOARD-A, board-a]\n"
+                    "board_usage: [Linux]\n",
+                ),
+                (
+                    "second",
+                    "board_id: page_two\nplatformdetect_ids: [BOARD-A]\n"
+                    "board_usage: [MicroPython, Attached]\n",
+                ),
+                ("not-the-board-id", "board_id: pi_5\nboard_usage: [Linux]\n"),
+                ("board_b", "board_id: board_b\nplatformdetect_ids: []\n"),
+                ("unrelated", "board_id: unsupported\n"),
             ):
                 (directory / (filename + ".md")).write_text(
-                    f'---\nboard_id: "{board_id}"\n---\nboard_id: ignored\n',
+                    f"---\n{metadata}---\nboard_id: ignored\n",
                     encoding="utf-8",
                 )
             (directory / "pi_zero.txt").touch()
             self.assertEqual(
-                CHECK.unmatched_board_ids(routes, self.constants, root),
-                ["board_b", "pi_zero"],
-            )
-            (directory / "pi-zero.md").write_text(
-                "---\nboard_id: pi_zero\n---\n", encoding="utf-8"
-            )
-            self.assertEqual(
-                CHECK.unmatched_board_ids(routes, self.constants, root), ["board_b"]
+                CHECK.build_board_data(routes, self.constants, root),
+                [
+                    {
+                        "id": "board-a",
+                        "pages": [
+                            {"board_id": "page_one", "board_usage": ["Linux"]},
+                            {
+                                "board_id": "page_two",
+                                "board_usage": ["MicroPython", "Attached"],
+                            },
+                        ],
+                    },
+                    {"id": "board_b", "pages": []},
+                    {
+                        "id": "pi_5",
+                        "pages": [{"board_id": "pi_5", "board_usage": ["Linux"]}],
+                    },
+                    {"id": "pi_zero", "pages": []},
+                ],
             )
 
     def test_missing_empty_or_invalid_checkout_fails(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             with self.assertRaisesRegex(ValueError, "Missing website directory"):
-                CHECK.website_board_ids(root)
+                CHECK.website_board_matches(root)
             directory = root / "_blinka"
             directory.mkdir()
-            with self.assertRaisesRegex(ValueError, "No Blinka board IDs"):
-                CHECK.website_board_ids(root)
+            with self.assertRaisesRegex(ValueError, "No Blinka board pages"):
+                CHECK.website_board_matches(root)
             page = directory / "board.md"
-            for contents in ("", "---\ntitle: No ID\n---\n", "---\nboard_id: [bad"):
+            for contents in (
+                "",
+                "---\ntitle: No ID\n---\n",
+                "---\nboard_id: [bad",
+                "---\nboard_id: board_a\nplatformdetect_ids: BOARD_A\n---\n",
+                "---\nboard_id: board_a\nboard_usage: [1]\n---\n",
+            ):
                 with self.subTest(contents=contents), self.assertRaisesRegex(
                     ValueError, "Invalid front matter"
                 ):
                     page.write_text(contents, encoding="utf-8")
-                    CHECK.website_board_ids(root)
+                    CHECK.website_board_matches(root)

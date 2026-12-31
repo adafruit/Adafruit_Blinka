@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Report Blinka board IDs without matching circuitpython.org metadata."""
+"""Generate Blinka website board data and report unmapped detection IDs."""
 
 import argparse
 import json
@@ -36,15 +36,16 @@ def supported_board_ids(imports, constants):
     return {board_id.lower() for board_id in ids}
 
 
-def website_board_ids(website):
-    """Read the board_id field from each Blinka page's YAML front matter."""
+def website_board_matches(website):
+    """Index website page IDs and usage labels by PlatformDetect ID."""
     directory = website / "_blinka"
     if not directory.is_dir():
         raise ValueError(f"Missing website directory: {directory}")
-    ids = set()
-    for page in sorted(directory.glob("*.md")):
-        if not page.is_file():
-            continue
+    pages = sorted(page for page in directory.glob("*.md") if page.is_file())
+    if not pages:
+        raise ValueError(f"No Blinka board pages found in {directory}")
+    matches = {}
+    for page in pages:
         lines = page.read_text(encoding="utf-8").splitlines()
         try:
             if not lines or lines[0] != "---":
@@ -54,33 +55,53 @@ def website_board_ids(website):
             board_id = metadata.get("board_id") if isinstance(metadata, dict) else None
             if not isinstance(board_id, str) or not board_id:
                 raise ValueError("Missing or invalid board_id")
+            platformdetect_ids = metadata.get("platformdetect_ids", [board_id])
+            board_usage = metadata.get("board_usage", [])
+            for key, values in (
+                ("platformdetect_ids", platformdetect_ids),
+                ("board_usage", board_usage),
+            ):
+                if not isinstance(values, list) or any(
+                    not isinstance(value, str) or not value.strip() for value in values
+                ):
+                    raise ValueError(f"{key} must be a list of non-empty strings")
         except (ValueError, yaml.YAMLError) as exc:
             raise ValueError(f"Invalid front matter in {page}: {exc}") from exc
-        ids.add(board_id.lower())
-    if not ids:
-        raise ValueError(f"No Blinka board IDs found in {directory}")
-    return ids
+        page_info = {"board_id": board_id, "board_usage": board_usage}
+        for platformdetect_id in {value.lower() for value in platformdetect_ids}:
+            matches.setdefault(platformdetect_id, []).append(page_info)
+    return matches
 
 
-def unmatched_board_ids(imports, constants, website):
-    """Return unmatched detection IDs, not presumed website filenames."""
-    return sorted(supported_board_ids(imports, constants) - website_board_ids(website))
+def build_board_data(imports, constants, website):
+    """List supported detection IDs with every matching website page."""
+    matches = website_board_matches(website)
+    return [
+        {"id": board_id, "pages": matches.get(board_id, [])}
+        for board_id in sorted(supported_board_ids(imports, constants))
+    ]
 
 
 def main():
-    """Print a reviewable report without modifying the website."""
+    """Print the missing board report and optionally write the board data."""
     from adafruit_platformdetect.constants import boards
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("website", type=Path, help="circuitpython-org checkout")
     parser.add_argument("--imports", type=Path, default=Path("src/board_imports.json"))
+    parser.add_argument("--output", type=Path, help="path for the generated JSON file")
     args = parser.parse_args()
     imports = json.loads(args.imports.read_text(encoding="utf-8"))
-    unmatched = unmatched_board_ids(imports, boards, args.website)
+    board_data = build_board_data(imports, boards, args.website)
+    if args.output:
+        args.output.write_text(
+            json.dumps(board_data, indent=2) + "\n", encoding="utf-8"
+        )
+
+    unmatched = [board["id"] for board in board_data if not board["pages"]]
     print("## Blinka board IDs without matching circuitpython.org metadata")
     print()
     if unmatched:
-        print("Review these IDs: existing pages may use different board_id values.")
         for board_id in unmatched:
             print(f"- `{board_id}`")
     else:
