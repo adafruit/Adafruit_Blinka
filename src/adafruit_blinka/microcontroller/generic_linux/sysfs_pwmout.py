@@ -336,7 +336,21 @@ class PWMOut:
         if not isinstance(frequency, (int, float)):
             raise TypeError("Invalid frequency type, should be int or float.")
 
-        self._set_period(1.0 / frequency)
+        # Keep the duty cycle ratio, as CircuitPython does. The kernel rejects
+        # a duty cycle longer than the period, so a shorter period is written
+        # after the duty cycle and a longer one before it.
+        old_period_ns = round(self._get_period() * 1e9)
+        period = 1.0 / frequency
+        period_ns = int(period * 1e9)
+        duty_cycle_ns = 0
+        if old_period_ns:
+            duty_cycle_ns = int(self._read_pin_attr(self._pin_duty_cycle_path))
+            duty_cycle_ns = duty_cycle_ns * period_ns // old_period_ns
+        if period_ns >= old_period_ns:
+            self._set_period(period)
+        self._write_pin_attr(self._pin_duty_cycle_path, "{}".format(duty_cycle_ns))
+        if period_ns < old_period_ns:
+            self._set_period(period)
 
     frequency = property(_get_frequency, _set_frequency)
     """Get or set the PWM's output frequency in Hertz.
