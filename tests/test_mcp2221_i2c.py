@@ -542,3 +542,50 @@ def test_nack_flag_from_an_earlier_transfer_is_ignored_while_sending(backend):
     )
     module.mcp2221.i2c_writeto(0x59, bytes(10))
     assert commands(device) == [0x10, 0x90] + [0x10] * module.MCP2221_RETRY_MAX
+
+
+def read_status(state, *, requested=64, transferred=0):
+    """Build an I2C status reply with 16-bit LE requested/transferred lengths."""
+    report = response(state=state)
+    report[9] = requested & 0xFF
+    report[10] = (requested >> 8) & 0xFF
+    report[11] = transferred & 0xFF
+    report[12] = (transferred >> 8) & 0xFF
+    return report
+
+
+@pytest.mark.parametrize("state", [0x50, 0x53, 0x54])
+def test_interrupted_long_read_is_drained_before_next_write(backend, state):
+    """A paused read in 0x50/0x53/0x54 is drained with 0x40 fetches so the chip
+    can STOP cleanly instead of cancelling into RESP_I2C_STOP_TOUT (0x62)."""
+    module, device = backend
+    device.script(
+        read_status(state, requested=64, transferred=0),
+        response(state=module.RESP_READ_PARTIAL, count=60, data=bytes(60)),
+        response(state=state),
+        response(state=module.RESP_READ_COMPL, count=4, data=bytes(4)),
+        response(state=module.RESP_I2C_IDLE),
+        response(),  # write command
+        response(),  # write completion status
+    )
+    module.mcp2221.i2c_writeto(0x59, b"\x01")
+    assert commands(device) == [0x10, 0x40, 0x10, 0x40, 0x10, 0x90, 0x10]
+    assert all(r[:3] != b"\x10\x00\x10" for r in device.commands)
+
+
+def test_interrupted_read_falls_back_to_cancel_if_not_idle_after_drain(backend):
+    """If the engine is still busy after draining, cancel runs as before."""
+    module, device = backend
+    device.script(
+        read_status(0x50, requested=4, transferred=0),
+        response(state=module.RESP_READ_COMPL, count=4, data=bytes(4)),
+        response(state=0x50),
+        response(),  # cancel
+        response(),  # read command
+        response(state=module.RESP_READ_COMPL, count=1, data=b"z"),
+    )
+    buf = bytearray(1)
+    module.mcp2221.i2c_readfrom_into(0x59, buf)
+    assert buf == b"z"
+    assert commands(device) == [0x10, 0x40, 0x10, 0x10, 0x91, 0x40]
+    assert device.commands[3][:3] == b"\x10\x00\x10"

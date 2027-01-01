@@ -24,6 +24,7 @@ RESP_ADDR_NACK = 0x25
 RESP_READ_ERR = 0x7F
 RESP_READ_COMPL = 0x55
 RESP_READ_PARTIAL = 0x54  # ???
+RESP_READ_STATES = (0x50, 0x53, RESP_READ_PARTIAL)
 RESP_I2C_IDLE = 0x00
 RESP_I2C_START_TOUT = 0x12
 RESP_I2C_RSTART_TOUT = 0x17
@@ -379,10 +380,52 @@ class MCP2221:
             # bus release will need "a few hundred microseconds"
             time.sleep(0.001)
 
+    def _i2c_drain_read(self, status):
+        """Finish an interrupted I2C read with 0x40 fetches so the chip can STOP.
+
+        Cancelling while the MCP2221 is paused mid-read can deadlock the bus in
+        RESP_I2C_STOP_TOUT (0x62) when the target holds SDA low for a 0 bit.
+        """
+        requested = status[9] | (status[10] << 8)
+        transferred = status[11] | (status[12] << 8)
+        remaining = max(0, requested - transferred)
+        max_fetches = (
+            (remaining + MCP2221_MAX_I2C_DATA_LEN - 1) // MCP2221_MAX_I2C_DATA_LEN
+            if remaining > 0
+            else 1
+        )
+        for _ in range(max_fetches):
+            for _ in range(MCP2221_RETRY_MAX):
+                resp = self._hid_xfer(b"\x40")
+                if resp[2] == RESP_ADDR_NACK:
+                    return
+                if resp[1] == RESP_I2C_PARTIALDATA:
+                    time.sleep(0.001)
+                    continue
+                if resp[1] != 0x00:
+                    return
+                if resp[3] == RESP_READ_ERR:
+                    time.sleep(0.001)
+                    continue
+                if resp[2] == RESP_READ_COMPL or (resp[3] == 0x00 and resp[2] == 0x00):
+                    return
+                break
+            if self._i2c_state() == RESP_I2C_IDLE:
+                return
+
+    def _i2c_release(self, status):
+        """Drain a paused read before falling back to cancel."""
+        if status[8] in RESP_READ_STATES:
+            self._i2c_drain_read(status)
+            if self._i2c_state() == RESP_I2C_IDLE:
+                return
+        self._i2c_cancel()
+
     def _i2c_prepare(self, ready_states):
         """Cancel whatever the I2C engine is doing unless it's in a ready state."""
-        if self._i2c_state() not in ready_states:
-            self._i2c_cancel()
+        status = self._i2c_status()
+        if status[8] not in ready_states:
+            self._i2c_release(status)
 
     # pylint: disable=too-many-arguments,too-many-branches,too-many-statements
     def _i2c_write(self, cmd, address, buffer, start=0, end=None):
@@ -474,7 +517,8 @@ class MCP2221:
 
     def _i2c_read_prepare(self, cmd):
         """Check the I2C engine can take this read, and cancel if not."""
-        state = self._i2c_state()
+        status = self._i2c_status()
+        state = status[8]
         if cmd == 0x93:
             # A repeated-start read continues the write before it, which the
             # engine holds in state 0x45. In any other state that write is
@@ -483,11 +527,11 @@ class MCP2221:
             if state == RESP_I2C_WRITINGNOSTOP:
                 return
             if state != 0x00:
-                self._i2c_cancel()
+                self._i2c_release(status)
             raise OSError("I2C write before the read was lost")
         # The chip refuses a plain read (0x91) unless the engine is idle.
         if state != 0x00:
-            self._i2c_cancel()
+            self._i2c_release(status)
 
     def _i2c_read(self, cmd, address, buffer, start=0, end=None):
         checked = not self._i2c_ready
